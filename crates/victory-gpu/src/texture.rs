@@ -1247,8 +1247,15 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let observed = if alone {
+            None
+        } else {
+            let guard = *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"));
+            waited(1, || crate::watch::texture_writes(start, start + size, guard, last.asked))
+        };
+        if let Some((now, changed, false)) = observed {
+            if !changed {
                 return 0;
             }
             last.asked = now;
@@ -1272,15 +1279,11 @@ impl Staging {
         // the hash, which is taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
-        if !alone
-            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
-        {
+        if let Some((now, changed, true)) = observed {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame

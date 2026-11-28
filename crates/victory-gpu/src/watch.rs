@@ -166,11 +166,6 @@ impl Notes {
         self.shard_mut(page).note(page, parts, now)
     }
 
-    /// See [`Shard::parts_since`].
-    fn parts_since(&self, page: usize, taken: u64) -> u16 {
-        self.read(shard_of(page)).parts_since(page, taken)
-    }
-
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
@@ -192,9 +187,15 @@ impl Notes {
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.range_since(first, last, 0)
+    }
+
+    fn range_since(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
         self.each(first, last, |p, w| {
-            out.push((p, w));
+            if w > since {
+                out.push((p, w));
+            }
             true
         });
         out
@@ -270,17 +271,23 @@ impl Held<'_> {
     }
 
     /// The notes of pages `[first, last)` in page order; their parts held.
+    #[cfg(test)]
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.range_since(first, last, 0)
+    }
+
+    fn range_since(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
+        let newer = |(&page, &write): (&usize, &u64)| (write > since).then_some((page, write));
         match pieces(first, last) {
             Some(pieces) => pieces
                 .into_iter()
-                .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
+                .flat_map(|(from, to)| self.shard(from).written.range(from..to).filter_map(newer))
                 .collect(),
             None => {
                 let all = if self.write.is_empty() {
-                    self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+                    self.read.iter().flat_map(|s| s.written.range(first..last)).filter_map(newer).collect::<Vec<_>>()
                 } else {
-                    self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+                    self.write.iter().flat_map(|s| s.written.range(first..last)).filter_map(newer).collect::<Vec<_>>()
                 };
                 let mut all = all;
                 all.sort_unstable();
@@ -298,7 +305,12 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
         return Vec::new();
     }
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
+    let mut parts = Vec::with_capacity(pages.len());
+    for group in pages.chunk_by(|a, b| shard_of(a.0) == shard_of(b.0)) {
+        let shard = j.notes.read(shard_of(group[0].0));
+        parts.extend(group.iter().map(|&(page, taken)| shard.parts_since(page, taken)));
+    }
+    parts
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -1180,6 +1192,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         while k < pieces.len()
             && pieces[k].0 <= last.saturating_add(gap)
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            // A known view in a gap would make the kernel reject the merged
+            // query, which would then have to retry each side.
+            && (pieces[k].0 <= last || !refused_as_view(last * PAGE, pieces[k].0 * PAGE))
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -1488,21 +1503,33 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (now, pages, _) = observed_writes(start, end, guarded, 0)?;
+    Some((now, pages))
+}
+
+/// One watch query with the origin of its result. A guard result still
+/// requires the texture's periodic check for writes through another view.
+pub(crate) fn texture_writes(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool, bool)> {
+    let (now, pages, guard_result) = observed_writes(start, end, guarded, since)?;
+    Some((now, since == 0 || !pages.is_empty(), guard_result))
+}
+
+fn observed_writes(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range_since(first, last, since)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        (next_asking(), held.range_since(first, last, since))
     };
     if let Some(known) = ahead(&journal()) {
-        return Some(known);
+        return Some((known.0, known.1, false));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1511,7 +1538,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
-        return Some(fresh());
+        let (now, pages) = fresh();
+        return Some((now, pages, true));
     }
     // Renderer port #6: view memory, which the kernel would refuse, and the
     // caller does not ask the guards (textures, which then guard by a way of
@@ -1523,7 +1551,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // about any of it in between.
     let _range = Asking::hold(first, last);
     if let Some(known) = ahead(&journal()) {
-        return Some(known);
+        return Some((known.0, known.1, false));
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
@@ -1569,7 +1597,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     };
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
-        return Some(fresh());
+        let (now, pages) = fresh();
+        return Some((now, pages, guards_asked));
     }
     let answer = if port_journal() {
         // Renderer port #7: shared, the range's parts held for writing (the
@@ -1581,14 +1610,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
-        (now, held.range(first, last))
+        (now, held.range_since(first, last, since))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
-        (now, j.notes.range(first, last))
+        (now, j.notes.range_since(first, last, since))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -1596,7 +1625,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
-    Some(answer)
+    Some((answer.0, answer.1, guards_asked))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes

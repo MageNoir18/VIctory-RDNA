@@ -106,11 +106,17 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
-    pub(crate) heap: ID3D12Heap,
+    pub(crate) heap: PlacedHeap,
     /// The host GPU address of the title memory's first byte.
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+}
+
+/// Keeps the backing alive for as long as a placed shadow is retained.
+pub(crate) enum PlacedHeap {
+    Private { _heap: ID3D12Heap },
+    Port { _region: std::sync::Arc<crate::port::Region> },
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +133,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap: PlacedHeap::Private { _heap: heap }, gpu, bias: start - at })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -190,11 +196,11 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
-    crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    let high = crate::port::forget(at, len);
+    if !high && STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let gone = crate::shadow::in_place_let_go(at as u64, len as u64, high);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 

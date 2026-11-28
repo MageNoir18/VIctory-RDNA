@@ -56,6 +56,7 @@ struct TableBinding {
 #[derive(Default)]
 struct TableBindings {
     plan: u64,
+    roots: [u64; 4],
     entries: Vec<Option<TableBinding>>,
     snapshots: [u64; 4],
 }
@@ -650,7 +651,9 @@ pub(crate) struct State {
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     snapshot_copies: crate::descriptor::host::SnapshotCopies,
-    table_bindings: [TableBindings; 2],
+    // Graphics shaders alternate between their stage plans on each draw.
+    // Keep several per bind point, most recently used first.
+    table_bindings: [[TableBindings; 4]; 2],
     table_reads: TableReads,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1445,7 +1448,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.table_bindings.iter_mut().for_each(|tables| tables.plan = 0);
+        self.table_bindings.iter_mut().flatten().for_each(|tables| tables.plan = 0);
         self.heaps = [0; 2];
         self.bound_heaps = [None; 2];
         for &h in heaps {
@@ -1470,7 +1473,7 @@ impl State {
         if matches!(self.roots_ref(compute).get(slot as usize), Some(Root::Table(old)) if *old == handle) {
             return;
         }
-        self.table_bindings[usize::from(compute)].plan = 0;
+        self.invalidate_table_root(compute, slot);
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
@@ -1527,8 +1530,8 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        let mut views = Few::<_, 8>::default();
+        let mut keys = Few::<_, 8>::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1572,18 +1575,25 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let depth_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
+        let same = self.host_targets.as_ref().is_some_and(|(rtvs, depth)| {
+            rtvs.as_slice() == &*keys && *depth == depth_key
+        });
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
-        {
+        if same && *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0")) {
             return;
         }
-        if list.shader_profile.is_some() && self.host_targets.as_ref() != Some(&now) {
+        if list.shader_profile.is_some() && !same {
             list.profile_command("render target setup");
         }
-        self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        let (old, depth) = self.host_targets.get_or_insert_with(Default::default);
+        old.clear();
+        old.extend_from_slice(&keys);
+        *depth = depth_key;
+        let mut rtvs = Few::<_, 8>::default();
+        for (texture, desc) in views.iter() {
+            rtvs.push(host.rtv(*texture, desc.as_ref()));
+        }
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -1799,10 +1809,7 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => crate::descriptor::heap(h as This).host(),
-        }?;
+        let heap = self.bound_heaps[0]?.host()?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         // (What it may write: its root views of unordered access.)
         let written: Vec<u64> = t
@@ -1981,6 +1988,7 @@ impl State {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
             self.bound_heaps[0] = Some(crate::descriptor::heap(heap as This));
+            self.table_bindings.iter_mut().flatten().for_each(|tables| tables.plan = 0);
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
@@ -2318,10 +2326,7 @@ impl State {
             }
             return true;
         }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
+        let heap = self.bound_heaps[0];
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
@@ -2384,10 +2389,7 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
+        let heap = self.bound_heaps[0];
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
@@ -2465,12 +2467,7 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.bound_heaps[0]?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         // One key per list, as textures have: no title resource is there.
@@ -3837,7 +3834,18 @@ impl State {
 
     fn table_root_overwritten(&mut self, compute: bool, slot: u32) {
         if matches!(self.roots_ref(compute).get(slot as usize), Some(Root::Table(_))) {
-            self.table_bindings[usize::from(compute)].plan = 0;
+            self.invalidate_table_root(compute, slot);
+        }
+    }
+
+    fn invalidate_table_root(&mut self, compute: bool, slot: u32) {
+        if slot <= u8::MAX.into() {
+            let (word, bit) = table_bit(slot as usize);
+            for bindings in &mut self.table_bindings[usize::from(compute)] {
+                if bindings.roots[word] & bit != 0 {
+                    bindings.plan = 0;
+                }
+            }
         }
     }
 
@@ -3905,15 +3913,26 @@ impl State {
         compute: bool,
         table_ns: Option<&mut [u64; TablePhase::Count as usize]>,
     ) -> Few<(u8, u32), 16> {
+        if plan.groups.is_empty() {
+            return Few::default();
+        }
         let mut sample = table_ns.map(|ns| (ns, std::time::Instant::now()));
         let stage = usize::from(compute);
-        let mut bindings = std::mem::take(&mut self.table_bindings[stage]);
+        let cache = &mut self.table_bindings[stage];
+        let index = cache.iter().position(|bindings| bindings.plan == plan.id)
+            .or_else(|| cache.iter().position(|bindings| bindings.plan == 0))
+            .unwrap_or(cache.len() - 1);
+        cache[..=index].rotate_right(1);
+        let mut bindings = std::mem::take(&mut cache[0]);
         if bindings.plan != plan.id {
             bindings.plan = plan.id;
+            bindings.roots = [0; 4];
             bindings.entries.clear();
             bindings.snapshots = [0; 4];
             let roots = self.roots_ref(compute);
             for (g, group) in plan.groups.iter().enumerate() {
+                let (word, bit) = table_bit(usize::from(group.slot));
+                bindings.roots[word] |= bit;
                 let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
                     bindings.entries.push(None);
                     continue;
@@ -4259,7 +4278,7 @@ impl State {
             made.push((slot, first * 32));
             mark_table(&mut sample, TablePhase::Create);
         }
-        self.table_bindings[stage] = bindings;
+        self.table_bindings[stage][0] = bindings;
         made
     }
 
@@ -5649,16 +5668,24 @@ mod tests {
         use super::State;
         let mut state = State::default();
         state.set_table(false, 3, 0x1000);
-        state.table_bindings[0].plan = 1;
-        state.table_bindings[1].plan = 2;
+        state.table_bindings[0][0].plan = 1;
+        state.table_bindings[0][0].roots[0] = 1 << 3;
+        state.table_bindings[0][1].plan = 3;
+        state.table_bindings[0][1].roots[0] = 1 << 3 | 1 << 4;
+        state.table_bindings[0][2].plan = 4;
+        state.table_bindings[0][2].roots[0] = 1 << 4;
+        state.table_bindings[1][0].plan = 2;
         state.set_table(false, 3, 0x1000);
         state.set_view(false, 2, 0x2000);
-        assert_eq!(state.table_bindings[0].plan, 1);
+        assert_eq!(state.table_bindings[0][0].plan, 1);
         state.set_constants(false, 3, &[1], 0);
-        assert_eq!(state.table_bindings[0].plan, 0);
-        assert_eq!(state.table_bindings[1].plan, 2);
+        assert_eq!(state.table_bindings[0][0].plan, 0);
+        assert_eq!(state.table_bindings[0][1].plan, 0);
+        assert_eq!(state.table_bindings[0][2].plan, 4);
+        assert_eq!(state.table_bindings[1][0].plan, 2);
         state.set_heaps(&[]);
-        assert_eq!(state.table_bindings[1].plan, 0);
+        assert_eq!(state.table_bindings[0][2].plan, 0);
+        assert_eq!(state.table_bindings[1][0].plan, 0);
     }
 
     #[test]

@@ -8397,8 +8397,7 @@ fn list_front(steps: &[Step], textures: bool, ask: bool, ask_gap: usize) -> List
     let mut last = (0, 0);
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
-            let in_place = shadow.in_place();
-            if in_place && !ask {
+            if shadow.in_place() {
                 return None;
             }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -8410,10 +8409,10 @@ fn list_front(steps: &[Step], textures: bool, ask: bool, ask_gap: usize) -> List
                 });
                 last = (key, index);
             }
-            if ask {
+            if ask && shadow.asked_ahead() {
                 refreshes[last.1].1.add(*from, to, ask_gap);
             }
-            (!in_place).then_some(Touch::Refresh(key, *from, to))
+            Some(Touch::Refresh(key, *from, to))
         }
         Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
         Step::Texture(upload) if textures => {

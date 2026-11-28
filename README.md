@@ -249,6 +249,16 @@ From the project folder, run the release build with GPU timestamps enabled.
 
 Search for `shader GPU profile` in the log. The frame-rate report includes time by work type, the 15 heaviest pass groups and the 15 mesh, pixel and compute hashes with the most inclusive pass time. Graphics pass groups include the pipeline, viewport size and attachment counts. Mesh and pixel shaders in the same draw share its interval, so their rows overlap. Separately submitted work such as copy-queue uploads lies outside these intervals.
 
+### High-buffer in-place experiment
+
+```powershell
+.\scripts\play-rdna.ps1 -More @{ VICTORY_PORT_HIGH_BUFFERS = '1'; VICTORY_PORT_HIGH_MB = '512'; VICTORY_SCOPED_BARRIERS = '0' } -Log .\port-high-buffers.log
+```
+
+Port 1B allows large buffers above 4 GiB to use their existing title pages when the buffer's 64 KiB-aligned range is one committed, contiguous stretch of a physical section. Eligible regions are admitted on first use. The live mapping budget defaults to 512 MiB. A budget of zero disables high-buffer section placement while this switch is set.
+
+Compare `renderer port 1B`, `top copied buffers`, `refresh_front`, GPU time and FPS on the same scene with and without the switch. The GPU accesses admitted pages in system memory over PCIe. Buffers that miss eligibility or exceed the budget use the normal shadow path.
+
 ---
 
 ## 🔍 Visual Quality, Honest Status & Known Limitations

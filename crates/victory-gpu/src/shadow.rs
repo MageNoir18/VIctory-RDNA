@@ -117,7 +117,7 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    place: Option<(crate::inplace::PlacedHeap, u64)>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2823,7 +2823,30 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{KERNEL_PAGE, Shadow};
+    use super::{KERNEL_PAGE, PAGE, Shadow};
+
+    #[test]
+    fn a_large_refresh_copies_only_the_written_pages_after_its_baseline() {
+        const PAGES: usize = 12;
+        let mut title = vec![7u8; (PAGES + 1) * PAGE];
+        let start = title.as_ptr() as usize;
+        let from = start.next_multiple_of(PAGE);
+        let to = from + PAGES * PAGE;
+        let mut side = vec![0u8; PAGES * PAGE];
+        let copy = Shadow::unbacked(from as u64, side.as_mut_ptr(), side.len() as u64, false);
+        assert_eq!(copy.copy_stale(from, to, 1, &[]), side.len());
+
+        let dirty = [0, 2, 3, 6, 9, 11];
+        // Give the skipped pages different bytes as well, so a copy that
+        // accidentally bridges a clean interval changes the result.
+        title.fill(8);
+        let notes = dirty.map(|page| (from / PAGE + page, 2));
+        assert_eq!(copy.copy_stale(from, to, 2, &notes), dirty.len() * PAGE);
+        for (i, bytes) in side.chunks_exact(PAGE).enumerate() {
+            let expected = if dirty.contains(&i) { 8 } else { 7 };
+            assert!(bytes.iter().all(|&byte| byte == expected), "page {i}");
+        }
+    }
 
     /// A page that only a landing wrote is not sent up again; one the title
     /// wrote too is, and so is every page no landing was noted in.
@@ -3667,15 +3690,21 @@ impl Shadow {
     /// The copy's bytes at offsets `[from, to)` change: a kept snapshot is
     /// not current there any more.
     fn changed(&self, from: usize, to: usize) {
-        if !keeps() || from >= to {
+        self.changed_ranges(std::iter::once((from, to)));
+    }
+
+    fn changed_ranges(&self, ranges: impl Iterator<Item = (usize, usize)>) {
+        if !keeps() {
             return;
         }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if kept.0.is_empty() {
             return;
         }
-        for piece in self.pieces(from, to) {
-            kept.0[piece] = false;
+        for (from, to) in ranges.filter(|r| r.0 < r.1) {
+            for piece in self.pieces(from, to) {
+                kept.0[piece] = false;
+            }
         }
     }
 
@@ -4160,18 +4189,33 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
+        let mut writes = written.iter().filter(|&&(_, write)| write > ranged).peekable();
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
+        let mut page = from / PAGE;
+        while page <= last {
+            if ranged != 0 {
+                // This entire span has a baseline already. Go straight
+                // to writes newer than it instead of walking the cold pages.
+                let next = writes.peek().map_or(last + 1, |write| write.0);
+                if next > page {
+                    if let Some((first, known)) = run.take() {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    }
+                    page = next;
+                    if page > last {
+                        break;
+                    }
+                }
+            }
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
@@ -4203,6 +4247,7 @@ impl Shadow {
             } else if let Some((first, known)) = run.take() {
                 runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
             }
+            page += 1;
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some((first, known)) = run {
@@ -4233,24 +4278,57 @@ impl Shadow {
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
+        // Plain copies can publish their dirty ranges together after the
+        // workers finish, instead of contending for the same two locks on
+        // every run. Keep the compare/landing paths for buffers that need them.
+        let exact = self.carded()
+            && (crate::host::upcheck::on() || self.changes_only.load(Ordering::Relaxed) || send_changed());
+        let echo = !exact && self.carded() && self.landing.load(Ordering::Acquire) && land_echo();
+        let (mut parts, mut jobs) = (Vec::with_capacity(bytes / PART + runs.len()), Vec::new());
+        let (mut first, mut room) = (0, PART);
+        for &(from, to, known) in &runs {
             let mut at = from;
             while at < to {
-                // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                // Pack short dirty runs together and split long ones at
+                // page boundaries.
+                let next = (at + room).next_multiple_of(PAGE).min(to);
                 parts.push((at, next, known));
+                room = room.saturating_sub(next - at);
+                if room == 0 {
+                    jobs.push(first..parts.len());
+                    first = parts.len();
+                    room = PART;
+                }
                 at = next;
             }
         }
+        if first != parts.len() {
+            jobs.push(first..parts.len());
+        }
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
+        wide_each(jobs.len(), move |i| {
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
-            let (from, to, known) = parts[i];
-            this.take(from, to, known);
+            let ranges = &parts[jobs[i].clone()];
+            if echo {
+                this.take_landed_ranges(ranges.iter().copied());
+                return;
+            }
+            for &(from, to, known) in ranges {
+                if exact {
+                    this.take(from, to, known);
+                } else {
+                    this.copy_bytes(from, to);
+                }
+            }
         });
+        if !exact && !echo {
+            let start = self.start as usize;
+            let offsets = || runs.iter().map(|&(a, b, _)| (a - start, b - start));
+            self.changed_ranges(offsets());
+            self.card_changed_runs(offsets());
+        }
         bytes
     }
 
@@ -4274,6 +4352,11 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        self.take_landed_ranges(std::iter::once((from, to, true)));
+        to - from
+    }
+
+    fn take_landed_ranges(&self, ranges: impl Iterator<Item = (usize, usize, bool)>) {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4283,26 +4366,35 @@ impl Shadow {
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
             let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-            let mut at = from;
-            while at < to {
-                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
-                // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
+            for (from, to, known) in ranges {
+                if !known {
+                    runs.push((from, to, false));
+                    continue;
                 }
-                match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
-                    _ => runs.push((at, next, noted)),
+                let mut at = from;
+                while at < to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                    let page = at / KERNEL_PAGE - first;
+                    let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                    // (A page looked at in part is looked at again.)
+                    if noted && next - at == KERNEL_PAGE {
+                        bits[page / 64] &= !(1 << (page % 64));
+                    }
+                    match runs.last_mut() {
+                        Some(last) if last.2 == noted && last.1 == at && next - last.0 <= PAGE => last.1 = next,
+                        _ => runs.push((at, next, noted)),
+                    }
+                    at = next;
                 }
-                at = next;
             }
         }
+        let mut dirty = Vec::new();
+        let mut echo = [0; 2];
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    self.copy_bytes(from, to);
+                    dirty.push((from - start, to - start));
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -4317,18 +4409,23 @@ impl Shadow {
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo[0] += next - at;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo[1] += next - at;
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        dirty.push((at - start, next - start));
                     }
                     at = next;
                 }
             }
         });
-        to - from
+        self.changed_ranges(dirty.iter().copied());
+        self.card_changed_runs(dirty.into_iter());
+        for (counter, bytes) in ECHO.iter().zip(echo) {
+            if bytes != 0 {
+                counter.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
@@ -4401,6 +4498,16 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        self.copy_bytes(from, to);
+        // After the bytes are in: a snapshot taken meanwhile is not current.
+        self.changed(from - start, to - start);
+        self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Copies an already clipped range. The caller publishes its dirty bytes.
+    fn copy_bytes(&self, from: usize, to: usize) {
+        let start = self.start as usize;
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -4413,10 +4520,6 @@ impl Shadow {
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
-        // After the bytes are in: a snapshot taken meanwhile is not current.
-        self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
-        to - from
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -5186,7 +5289,7 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+pub(crate) fn in_place_let_go(at: u64, len: u64, high: bool) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
@@ -5199,9 +5302,12 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        // A large high buffer may start behind hundreds of smaller entries.
+        // Port regions cover at most 512 MiB, so use an address bound when
+        // a budgeted region was invalidated.
+        let (first, limit) = if high { (at.saturating_sub(crate::port::MOST), usize::MAX) } else { (0, 256) };
+        for (_, entry) in map.range_mut((first, 0)..(end, 0)).rev().take(limit) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
@@ -5360,13 +5466,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not. Above 4 GiB
-        // (`VICTORY_PORT_BUFFERS=1`), keep `big` buffers in local GDDR6 VRAM
-        // so GPU-heavy buffers do not stall over PCIe.
-        if (!big || key.0 + len <= (1u64 << 32))
-            && let Some(placed) = crate::port::place_for(key.0, len, false)
-        {
+        // Port 1B can admit the large high buffers that normally get a VRAM shadow.
+        if let Some(placed) = crate::port::place_for(key.0, len, false, big) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -5686,7 +5787,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true, false).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

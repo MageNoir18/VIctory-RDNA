@@ -324,10 +324,13 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self, worker_times: Option<&Mutex<OpTimes>>) {
+        let (mut translated, mut micros) = (0, 0);
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
+                    STATS[0].fetch_add(translated, Relaxed);
+                    STATS[1].fetch_add(micros, Relaxed);
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
@@ -351,8 +354,8 @@ impl Recording {
             } else {
                 translate::<false>(back, &chunk, left, &mut [])
             };
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            translated += calls;
+            micros += began.elapsed().as_micros() as u64;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
