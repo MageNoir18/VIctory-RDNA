@@ -38,7 +38,19 @@ pub(super) fn on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UP_QUEUE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_UP_QUEUE").or_else(|| std::env::var_os("VICTORY_UPQ")).is_some_and(|v| v == "1")
+    })
+}
+
+/// Tiny uploads cost less on the drawing queue than the extra submit and
+/// cross-queue fence. Set to zero to test every eligible upload.
+fn min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_UP_QUEUE_MIN_KIB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024).saturating_mul(1024)
+    })
 }
 
 /// The most bytes one submission sends this way; more go as before.
@@ -80,7 +92,7 @@ static QUEUE: Mutex<Option<Option<Queue>>> = Mutex::new(None);
 /// Since the last frame-rate line: submissions, bytes, copies sent this
 /// way; submissions that went as before because they were too big or
 /// something could not be made.
-pub(super) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(super) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn make_queue(device: &ID3D12Device) -> Option<Queue> {
     // SAFETY: plain object creation.
@@ -90,7 +102,10 @@ fn make_queue(device: &ID3D12Device) -> Option<Queue> {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                 ..Default::default()
-            })?;
+            }).or_else(|_| device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            }))?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             Ok(Queue { queue, fence, sent: 0, free: Vec::new() })
         })()
@@ -139,6 +154,11 @@ pub(super) unsafe fn send(
     ranges: &[Range<'_>],
     mut record: impl FnMut(usize, &ID3D12Resource, u64),
 ) -> Option<Slot> {
+    let bytes: u64 = ranges.iter().map(|r| r.3).sum();
+    if bytes != 0 && bytes < min_bytes() {
+        STATS[4].fetch_add(1, Relaxed);
+        return None;
+    }
     let total: u64 = ranges.iter().map(|r| r.3.next_multiple_of(256)).sum();
     if total == 0 || total > MOST {
         STATS[3].fetch_add(1, Relaxed);
@@ -168,7 +188,7 @@ pub(super) unsafe fn send(
     // SAFETY: the slot's last submission has run (it came back with its
     // plan); the caller's for the buffers.
     let recorded = unsafe {
-        (|| -> windows::core::Result<()> {
+        (|| -> windows::core::Result<ID3D12CommandList> {
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
             let mut at = 0u64;
@@ -177,18 +197,25 @@ pub(super) unsafe fn send(
                 at += bytes.next_multiple_of(256);
             }
             slot.list.Close()?;
-            q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
-            q.sent += 1;
-            q.queue.Signal(&q.fence, q.sent)?;
-            Ok(())
+            windows::core::Interface::cast::<ID3D12CommandList>(&slot.list)
         })()
     };
-    if let Err(e) = recorded {
-        // (Nothing waits for a copy that was not sent.)
-        tracing::warn!(error = %e, "what goes up to copies in the card's memory could not go on the copy queue: as before");
-        q.free.push(slot);
-        STATS[3].fetch_add(1, Relaxed);
-        return None;
+    let list = match recorded {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(error = %e, "what goes up to copies in the card's memory could not go on the copy queue: as before");
+            STATS[3].fetch_add(1, Relaxed);
+            return None;
+        }
+    };
+    // SAFETY: a closed copy list and a fence of this queue. Once dispatched,
+    // the slot cannot go back to the pool until GPU completion.
+    unsafe {
+        q.queue.ExecuteCommandLists(&[Some(list)]);
+        q.sent += 1;
+        if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
+            super::fail(format_args!("could not signal the upload queue after dispatch ({e})"));
+        }
     }
     // SAFETY: a fence of ours that the copy queue signals.
     if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
@@ -196,7 +223,9 @@ pub(super) unsafe fn send(
         // what follows still finds the bytes.
         tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
         // SAFETY: as above; a null event waits until the value is reached.
-        let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
+        if let Err(e) = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) } {
+            super::fail(format_args!("could not wait for the upload queue after dispatch ({e})"));
+        }
     }
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
@@ -204,7 +233,7 @@ pub(super) unsafe fn send(
         at += r.3.next_multiple_of(256);
     }
     STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(ranges.iter().map(|r| r.3).sum::<u64>(), Relaxed);
+    STATS[1].fetch_add(bytes, Relaxed);
     STATS[2].fetch_add(ranges.len() as u64, Relaxed);
     Some(slot)
 }
@@ -224,12 +253,53 @@ pub(super) fn give_back(slot: Slot, release: Option<&mut super::release::Batch>)
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
-    let [subs, bytes, copies, before] = [0, 1, 2, 3].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
-    if subs + before > 0.0 {
+    let [subs, bytes, copies, before, small] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
+    if subs + before + small > 0.0 {
         tracing::info!(
             "copies in the card's memory brought up on a copy queue per frame (VICTORY_UP_QUEUE): {subs:.1} submissions, \
-             {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with)",
+             {copies:.0} ranges, {:.1} MB; {small:.1} small submissions and {before:.1} fallbacks on the drawing queue",
             bytes / 1048576.0
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn drawing_queue_reads_the_upload_after_the_copy_queue_signals() {
+        let Some(host) = super::super::host() else {
+            eprintln!("no D3D12 host");
+            return;
+        };
+        const SIZE: u64 = 2 << 20;
+        let (upload, data) = host.upload_buffer(SIZE).unwrap();
+        let (readback, bytes) = host.shared_buffer(SIZE).unwrap();
+        // SAFETY: the test owns these buffers, queues, and lists; it waits
+        // for both GPU copies before reading or giving their storage back.
+        unsafe {
+            std::ptr::write_bytes(data, 0x59, SIZE as usize);
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).unwrap();
+            let allocator: ID3D12CommandAllocator =
+                host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let slot = send(host, &queue, &[(&readback, 0, &upload, SIZE)], |_, bounce, offset| {
+                list.CopyBufferRegion(&readback, 0, bounce, offset, SIZE);
+            }).expect("D3D12 copy queue should be available");
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            assert!(std::slice::from_raw_parts(bytes, SIZE as usize).iter().all(|&b| b == 0x59));
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            give_back(slot, None);
+        }
     }
 }

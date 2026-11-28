@@ -27,6 +27,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [int]$Fps = 0,
+    [ValidateSet('', 'quality', 'balanced', 'performance')][string]$Fsr4K = '',
     [string]$Output = '',
     [double]$Scale = 0,
     [string]$Log = '',
@@ -136,6 +137,10 @@ foreach ($entry in (@($preset.base.PSObject.Properties) + @($variant.PSObject.Pr
 
 if ($RayTracing) {
     $settings['VICTORY_BVH_BUILDER'] = '1'
+}
+
+if ($Fsr4K) {
+    $settings['VICTORY_FSR_4K'] = $Fsr4K.ToLowerInvariant()
 }
 
 if ($Fps -gt 0) {

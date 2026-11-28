@@ -110,6 +110,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    on_card: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -147,15 +148,17 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let on_card = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
-    name(&buffer, || "bytes a submission sends up".into());
+    name(&buffer, || if on_card { "bytes a submission sends up (GPU upload)" } else { "bytes a submission sends up" }.into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        on_card,
     })
 }
 
@@ -338,6 +341,11 @@ impl Own {
     /// The memory and the bytes of it used.
     pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
         (&self.memory.buffer, self.used)
+    }
+
+    /// The source was written directly to VRAM through a GPU upload heap.
+    pub(super) fn on_card(&self) -> bool {
+        self.memory.on_card
     }
 
     /// The memory, to be kept until the submission has run.

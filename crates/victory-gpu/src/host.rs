@@ -4560,7 +4560,7 @@ impl Host {
                         // With `upq`: the submission's own memory (the PC's)
                         // comes whole into a buffer of ours in the card's on
                         // the copy queue; the sends come from there.
-                        if looks.is_none() && upq::on() {
+                        if looks.is_none() && upq::on() && !own.on_card() {
                             let (memory, used) = own.source();
                             up = upq::send(self, &self.queue, &[(memory, 0, memory, used)], |_, _, _| {});
                         }
@@ -6096,6 +6096,7 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            crate::watch::ask_behind();
             {
                 let now = std::time::Instant::now();
                 SUBMIT_PHASES[10].fetch_add((now - phase_t).as_nanos() as u64, Ordering::Relaxed);
@@ -6156,6 +6157,9 @@ impl Host {
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
                     Ok(()) => {
+                        if _i == 0 {
+                            crate::watch::ask_behind();
+                        }
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
@@ -8096,7 +8100,7 @@ fn split_line(frames: f64) {
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms, {:.0} dirty pages (VICTORY_ASK_EARLY)",
         ms[0],
         ms[8],
         ms[1],
@@ -8120,6 +8124,7 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+        e[2],
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \

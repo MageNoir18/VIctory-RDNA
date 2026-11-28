@@ -611,6 +611,16 @@ impl Asking {
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
     }
+
+    /// Background work yields to any foreground kernel query.
+    fn try_hold_idle(first: usize, last: usize) -> Option<Asking> {
+        let mut held = ASKING.0.try_lock().ok()?;
+        if !held.is_empty() {
+            return None;
+        }
+        held.push((first, last));
+        Some(Asking(first, last))
+    }
 }
 
 impl Drop for Asking {
@@ -697,6 +707,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 
 /// Append one query's answer directly to a batch without a temporary vector.
 fn kernel_written_into(first: usize, last: usize, pages: &mut Vec<(usize, u16)>) -> bool {
+    kernel_written_mode(first, last, pages, no_reset())
+}
+
+fn kernel_written_mode(first: usize, last: usize, pages: &mut Vec<(usize, u16)>, keep: bool) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -708,7 +722,6 @@ fn kernel_written_into(first: usize, last: usize, pages: &mut Vec<(usize, u16)>)
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -912,22 +925,9 @@ pub(crate) fn slow_asks() -> [u64; 3] {
     [0, 1, 2].map(|i| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Whether a thread asks, between a submission's askings, about the memory
-/// they found written (`VICTORY_ASK_EARLY=<ms>` between its rounds; off
-/// unless given: in run cpu-2 the submissions' own askings were none the
-/// cheaper for its 650 a frame, 12 to 18 ms where 9 were).
-///
-/// An asking's cost is the pages it finds written and resets, some 1.4
-/// microseconds each, and the title writes 7,000 a frame: the first
-/// submission that refreshes its 174 MB heap stood 8 to 10 ms in one call
-/// (session play-1125-0203). Asked a little at a time while the title
-/// records, the same pages are in the journal when the submission comes, and
-/// its own asking finds those written since.
-///
-/// Nothing is seen later than before: a page goes into the journal as found
-/// written by an asking of its own number, as from any thread that asks, and
-/// the submission still asks for itself. A page the title writes again after
-/// such a round faults once more.
+/// Minimum interval between background write-watch passes while GPU work
+/// is in flight (`VICTORY_ASK_EARLY=<ms>`; off unless given). The final
+/// submission query still checks for writes after a background pass.
 fn early() -> Option<std::time::Duration> {
     static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
@@ -939,88 +939,122 @@ fn early() -> Option<std::time::Duration> {
     })
 }
 
-/// The pieces of memory (by [`EARLY_PIECE`] pages) that submissions' askings
-/// found written lately: how many pages each, halved every round of 64.
-static HOT: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
-/// The pieces asked in a round, at most.
-const EARLY_MOST: usize = 24;
-/// The pages of a piece: 2 MiB.
-const EARLY_PIECE: usize = (2 << 20) / PAGE;
-/// Told when a submission asked.
-static HOT_MOVED: Condvar = Condvar::new();
-
-/// Since the last frame line: pieces asked early, the microseconds of it.
-static EARLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// [`EARLY`], taken.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn early_asks() -> [u64; 2] {
-    [0, 1].map(|i| EARLY[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+struct Early {
+    hot: BTreeMap<usize, u32>,
+    pending: bool,
 }
 
-/// A submission's asking found `written` (pages).
+static EARLY_WORK: (Mutex<Early>, Condvar) = (Mutex::new(Early { hot: BTreeMap::new(), pending: false }), Condvar::new());
+const EARLY_MOST: usize = 8;
+/// Pages per background write-watch query (2 MiB).
+const EARLY_PIECE: usize = (2 << 20) / PAGE;
+
+/// Since the last frame line: queries, microseconds, and dirty 4 KiB pages.
+static EARLY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn early_asks() -> [u64; 3] {
+    EARLY.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
 fn note_hot(written: &[(usize, u16)]) {
-    let Some(every) = early() else {
+    if early().is_none() || written.is_empty() {
         return;
-    };
-    let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
-    for (page, _) in written {
-        let n = hot.entry(page / EARLY_PIECE).or_default();
-        *n = (*n + 1).min(1 << 10);
     }
-    HOT_MOVED.notify_one();
-    drop(hot);
+    let mut work = EARLY_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+    for (page, parts) in written {
+        let score = work.hot.entry(page / EARLY_PIECE).or_default();
+        *score = (*score + parts.count_ones()).min(1 << 16);
+    }
+}
+
+/// Give the background worker one pass while the newly sent lists run.
+/// Several sends can share a pending pass.
+pub(crate) fn ask_behind() {
+    let Some(every) = early() else { return };
+    let mut work = EARLY_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+    if work.hot.is_empty() || work.pending {
+        return;
+    }
+    work.pending = true;
+    drop(work);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-ask-early".into()).spawn(move || ask_early(every));
     });
+    EARLY_WORK.1.notify_one();
 }
 
 fn ask_early(every: std::time::Duration) {
-    use std::sync::atomic::Ordering::Relaxed;
-    // So many rounds without a submission's asking: wait for one.
-    const IDLE: u32 = 100;
-    let mut round = 0u32;
-    let mut idle = 0;
-    let mut last = 0u64;
+    use std::time::{Duration, Instant};
+    let mut last = None::<Instant>;
+    let mut round = 0usize;
+    let mut pages = Vec::new();
     loop {
-        std::thread::sleep(every);
-        let pieces: Vec<usize> = {
-            let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
-            let now = ASKED.load(Relaxed);
-            idle = if now == last { idle + 1 } else { 0 };
-            while idle > IDLE {
-                hot = HOT_MOVED.wait(hot).unwrap_or_else(|e| e.into_inner());
-                idle = 0;
-            }
+        if let Some(last) = last {
+            std::thread::sleep(every.saturating_sub(last.elapsed()));
+        }
+        let pieces: Vec<_> = {
+            let work = EARLY_WORK.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut work = EARLY_WORK.1.wait_while(work, |work| !work.pending).unwrap_or_else(|e| e.into_inner());
+            work.pending = false;
             round += 1;
-            if round.is_multiple_of(64) {
-                hot.retain(|_, n| {
+            if round.is_multiple_of(16) {
+                work.hot.retain(|_, n| {
                     *n /= 2;
-                    *n > 0
+                    *n >= 16
                 });
             }
-            // The most written: a piece with a few pages is as dear to ask as
-            // one with many.
-            let mut most: Vec<(u32, usize)> = hot.iter().filter(|h| *h.1 >= 16).map(|(&p, &n)| (n, p)).collect();
-            most.sort_unstable_by(|a, b| b.cmp(a));
-            most.into_iter().take(EARLY_MOST).map(|(_, p)| p).collect()
+            let mut most: Vec<_> = work.hot.iter().filter(|h| *h.1 >= 16).map(|(&p, &n)| (n, p)).collect();
+            most.sort_unstable_by_key(|&(n, p)| (std::cmp::Reverse(n), p));
+            most.truncate(EARLY_MOST);
+            most
         };
-        let began = std::time::Instant::now();
-        let mut asked = 0;
-        for piece in pieces {
-            // (A submission's asking stands: what it holds is answered from
-            // the journal, and costs nothing here.)
-            if published(piece * EARLY_PIECE * PAGE, (piece + 1) * EARLY_PIECE * PAGE) {
+        let began = Instant::now();
+        last = Some(began);
+        for (_, piece) in pieces {
+            if began.elapsed() >= Duration::from_micros(750) || ask_once_active() {
+                break;
+            }
+            let (first, end) = (piece * EARLY_PIECE, (piece + 1) * EARLY_PIECE);
+            if published(first * PAGE, end * PAGE) || refused_as_view(first * PAGE, end * PAGE) {
                 continue;
             }
-            asked += 1;
-            let _ = writes(piece * EARLY_PIECE * PAGE, (piece + 1) * EARLY_PIECE * PAGE, false);
+            let Some(held) = Asking::try_hold_idle(first, end) else { break };
+            let started = Instant::now();
+            let found = ask_early_range(held, &mut pages);
+            EARLY[0].fetch_add(1, Ordering::Relaxed);
+            EARLY[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            EARLY[2].fetch_add(pages.iter().map(|(_, parts)| u64::from(parts.count_ones())).sum(), Ordering::Relaxed);
+            if !found {
+                // A 2 MiB piece may cross the end of a reservation.
+                EARLY_WORK.0.lock().unwrap_or_else(|e| e.into_inner()).hot.remove(&piece);
+            } else if !pages.is_empty() {
+                // Keep a hot piece eligible when the worker found most of its writes.
+                note_hot(&pages);
+            }
         }
-        EARLY[0].fetch_add(asked, Relaxed);
-        EARLY[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        last = ASKED.load(Relaxed);
     }
+}
+
+/// Publish reset pages before releasing the range to the next asker.
+fn ask_early_range(held: Asking, pages: &mut Vec<(usize, u16)>) -> bool {
+    pages.clear();
+    if !kernel_written_mode(held.0, held.1, pages, false) {
+        return false;
+    }
+    if !pages.is_empty() {
+        if port_journal() {
+            note_shared(pages);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in pages.iter() {
+                j.notes.note(page, parts, now);
+            }
+        }
+    }
+    true
 }
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
@@ -4212,6 +4246,30 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn background_reset_and_later_kernel_query_both_reach_the_journal() {
+        // SAFETY: the test owns this committed allocation until it is freed.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let end = p + 2 * PAGE;
+        let (before, _) = writes(p, end, false).unwrap();
+        // SAFETY: in the two committed pages of the allocation.
+        unsafe { (p as *mut u8).write(1) };
+        let held = Asking::hold(p / PAGE, end / PAGE);
+        assert!(Asking::try_hold_idle(p / PAGE, end / PAGE).is_none());
+        let mut pages = Vec::new();
+        assert!(ask_early_range(held, &mut pages));
+        assert_eq!(pages, [(p / PAGE, 1)]);
+        unsafe { ((p + PAGE) as *mut u8).write(1) };
+        let (now, written) = writes(p, end, false).unwrap();
+        let first = written.iter().find(|w| w.0 == p / PAGE).unwrap().1;
+        assert!(before < first && first < now);
+        assert!(written.contains(&(p / PAGE + 1, now)));
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
