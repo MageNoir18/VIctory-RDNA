@@ -33,6 +33,9 @@
 
 use std::collections::HashMap;
 
+#[path = "reuse.rs"]
+mod reuse;
+
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -243,6 +246,15 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & REUSE != 0 && reuse::descriptors(self) {
+            self.merge(passes);
+        }
+        if passes & FOLD != 0 && reuse::first_lanes(self) {
+            self.merge(passes);
+        }
+        if passes & LOADS != 0 && passes & DEAD != 0 {
+            reuse::raw_loads(self);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -542,6 +554,24 @@ impl Module {
         (self.type_of(low) == ty).then_some(low)
     }
 
+    /// In a selected arm, some conditions follow from the outer test.
+    fn implied_bit(&self, condition: V, holds: bool, inner: V, depth: u32) -> Option<bool> {
+        if condition == inner {
+            return Some(holds);
+        }
+        let depth = depth.checked_sub(1)?;
+        let V::Inst(i) = condition else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) if holds => self.implied_bit(a, true, inner, depth)
+                .or_else(|| self.implied_bit(b, true, inner, depth)),
+            Op::Bin(Bin::Or, a, b) if !holds => self.implied_bit(a, false, inner, depth)
+                .or_else(|| self.implied_bit(b, false, inner, depth)),
+            Op::Bin(Bin::Xor, a, b) if self.int_k(b) == Some((1, 1)) =>
+                self.implied_bit(a, !holds, inner, depth),
+            _ => None,
+        }
+    }
+
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
@@ -587,6 +617,10 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::And, _, Some(k)) if k & k.wrapping_add(1) == 0 =>
+                        self.unsigned_max(a, 6).filter(|&n| n <= k).map(|_| a),
+                    (Bin::And, Some(k), _) if k & k.wrapping_add(1) == 0 =>
+                        self.unsigned_max(b, 6).filter(|&n| n <= k).map(|_| b),
                     _ => None,
                 }
             }
@@ -656,19 +690,27 @@ impl Module {
                 // operands (two guarded writes of one register in a row).
                 let mut inner = false;
                 while let V::Inst(x) = t
-                    && let Op::Select(c2, t2, _) = self.insts[x as usize].op
-                    && c2 == c
+                    && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
+                    && let Some(holds) = self.implied_bit(c, true, c2, 6)
                 {
-                    (t, inner) = (t2, true);
+                    (t, inner) = (if holds { t2 } else { f2 }, true);
                 }
                 while let V::Inst(x) = f
-                    && let Op::Select(c2, _, f2) = self.insts[x as usize].op
-                    && c2 == c
+                    && let Op::Select(c2, t2, f2) = self.insts[x as usize].op
+                    && let Some(holds) = self.implied_bit(c, false, c2, 6)
                 {
-                    (f, inner) = (f2, true);
+                    (f, inner) = (if holds { t2 } else { f2 }, true);
                 }
                 if t == f {
                     return Some(t);
+                }
+                if let V::Inst(test) = c
+                    && let Op::Cmp(p @ (pred::EQ | pred::NE), a, b) = self.insts[test as usize].op
+                {
+                    let (equal, other) = if p == pred::EQ { (t, f) } else { (f, t) };
+                    if (equal, other) == (a, b) || (other, equal) == (a, b) {
+                        return Some(other);
+                    }
                 }
                 if self.int_bits(ty) == Some(1)
                     && self.int_k(t).is_some_and(|k| k.1 == 1)
@@ -676,11 +718,26 @@ impl Module {
                 {
                     return Some(c);
                 }
+                if self.int_bits(ty) == Some(1) && self.int_k(t) == Some((1, 0))
+                    && self.int_k(f) == Some((1, 1))
+                {
+                    self.insts[i as usize].op = Op::Bin(Bin::Xor, c, f);
+                    *changed = true;
+                    return None;
+                }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
                     *changed = true;
                 }
                 None
+            }
+            Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.unary.i32" => {
+                let [code, value] = args[..] else { return None };
+                if self.int_k(code) != Some((32, 30)) {
+                    return None;
+                }
+                let (_, value) = self.int_k(value)?;
+                Some(self.i32((value as u32).reverse_bits()))
             }
             Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.binary.i32" => {
                 let [opcode, a, b] = args[..] else { return None };
@@ -2002,6 +2059,7 @@ mod tests {
                                 inputs[a[0] as usize % inputs.len()].rotate_left(a[1] as u32 & 31),
                             ),
                             "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
+                            "dx.op.waveReadLaneFirst.i32" if a[0] == 118 => a[1],
                             "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
                             _ => {
                                 memory[a[0] as usize % 16] = a[1];

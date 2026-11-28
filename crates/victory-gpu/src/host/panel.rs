@@ -463,12 +463,14 @@ struct Snapshot {
     fps: f64,
     frame_ms: f64,
     gpu_ms: f64,
+    gpu_idle_ms: f64,
     gpu_pct: u32,
     submit_ms: f64,
     low1_fps: f64,
     max_ms: f64,
     draws: u64,
     dropped: u64,
+    pipelines_making: u64,
     width: u32,
     height: u32,
     gpu_name: String,
@@ -532,10 +534,10 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
     c.text_sep(14, 48, 2, WHITE, &trunc(&row2, 43));
 
-    // 3. Frame | submit | 1% low | max.
+    // 3. Frame | submit | GPU idle | 1% low.
     let row3 = format!(
-        "FRAME {:.1} | SUB {:.1} | 1% {:.0} | MAX {:.0}",
-        s.frame_ms, s.submit_ms, s.low1_fps, s.max_ms
+        "FRM {:.1} | SUB {:.1} | IDL {:.1} | 1% {:.0}",
+        s.frame_ms, s.submit_ms, s.gpu_idle_ms, s.low1_fps
     );
     c.text_sep(14, 68, 2, MUTED, &trunc(&row3, 43));
 
@@ -629,8 +631,12 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     // VICTORY
     c.text(14, 288, 2, LABEL, "VICTORY");
-    let vic_line = format!("RAM {:.1} GB | DROP {}", s.proc_ram_gb, s.dropped);
-    c.text_sep(val_x, 288, 2, WHITE, &trunc(&vic_line, max_chars));
+    let vic_col = if s.pipelines_making > 0 { ORANGE } else { WHITE };
+    let vic_line = format!(
+        "RAM {:.1}G | DRP {} | PSO {}",
+        s.proc_ram_gb, s.dropped, s.pipelines_making
+    );
+    c.text_sep(val_x, 288, 2, vic_col, &trunc(&vic_line, max_chars));
 
     // RAM
     c.text(14, 308, 2, LABEL, "RAM");
@@ -809,12 +815,14 @@ impl Panel {
             fps,
             frame_ms: ms,
             gpu_ms,
+            gpu_idle_ms: idle,
             gpu_pct,
             submit_ms,
             low1_fps,
             max_ms: self.worst,
             draws: c[10].round() as u64,
             dropped: c[8].round() as u64,
+            pipelines_making: crate::pipeline::making(),
             width: self.last_size.0,
             height: self.last_size.1,
             gpu_name: gpu_name.clone(),
@@ -951,12 +959,14 @@ mod tests {
             fps: 32.0,
             frame_ms: 31.2,
             gpu_ms: 28.7,
+            gpu_idle_ms: 2.5,
             gpu_pct: 92,
             submit_ms: 19.8,
             low1_fps: 14.0,
             max_ms: 95.0,
             draws: 8903,
             dropped: 0,
+            pipelines_making: 0,
             width: 2560,
             height: 1440,
             gpu_name: "AMD RADEON RX 9070 XT".into(),

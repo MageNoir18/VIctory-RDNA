@@ -268,6 +268,27 @@ fn run_cases_on(
 }
 
 #[test]
+fn multiply_high_preserves_signed_and_unsigned_upper_words() {
+    let cases = [
+        [u32::MAX, u32::MAX, 0, 0],
+        [0x8000_0000, 3, 0, 0],
+        [0xFFFF_0000, 0x10001, 0, 0],
+        [0, u32::MAX, 0, 0],
+    ];
+    for (op, signed) in [(0x16a, false), (0x16c, true)] {
+        let s = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), 0));
+        run_cases(&s, &cases, |backend, _, [a, b, ..], result| {
+            let product = if signed {
+                (i64::from(a as i32) * i64::from(b as i32)) as u64
+            } else {
+                u64::from(a) * u64::from(b)
+            };
+            assert_eq!(result, (product >> 32) as u32, "{backend}, op {op:#x}, {a:#x} * {b:#x}");
+        });
+    }
+}
+
+#[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
         [

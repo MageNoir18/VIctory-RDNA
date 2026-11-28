@@ -4497,16 +4497,18 @@ impl<'a> Lower<'a> {
 
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
-        let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let ext = if signed { Cast::SExt } else { Cast::ZExt };
-        let a = self.s.m.cast(c, ext, a, i64t);
-        let b = self.s.m.cast(c, ext, b, i64t);
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let k32 = self.s.m.int_const(i64t, 32);
-        let hi = self.s.m.bin(c, Bin::LShr, m, k32);
-        self.s.flags |= flags::INT64;
-        self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+        let i32t = self.s.t.i32;
+        let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t; 2]);
+        // DXIL IMul/UMul return the high dword first and the low second.
+        let product = self.s.op(
+            self.cur,
+            "binaryWithTwoOuts.i32",
+            Attr::ReadNone,
+            pair,
+            if signed { 41 } else { 42 },
+            &[a, b],
+        );
+        self.s.m.extract(self.cur, product, 0)
     }
 
     /// `0 × anything = 0`, as in D3D9.
