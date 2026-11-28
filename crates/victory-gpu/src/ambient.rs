@@ -624,6 +624,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    list.profile_command(match role {
+        Role::Radiance => "ambient radiance",
+        Role::Air => "ambient air",
+        Role::Resolve => "ambient resolve",
+    });
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

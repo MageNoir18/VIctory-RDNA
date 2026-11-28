@@ -1579,6 +1579,9 @@ impl State {
         {
             return;
         }
+        if list.shader_profile.is_some() && self.host_targets.as_ref() != Some(&now) {
+            list.profile_command("render target setup");
+        }
         self.host_targets = Some(now);
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
@@ -3317,6 +3320,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
+        list.profile_work("dispatch", Some(p), Default::default());
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -3737,9 +3741,11 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+                    self.profile_graphics(list, "mesh dispatch", pipeline);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, pipeline);
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -4323,6 +4329,15 @@ impl State {
         out
     }
 
+    #[inline]
+    fn profile_graphics(&self, list: &HostList, kind: &'static str, pso: Option<&HostPipeline>) {
+        if list.shader_profile.is_some() {
+            let extent = self.viewports.first().map_or([0, 0], |v| [v.Width as u32, v.Height as u32]);
+            let (colors, depth) = self.host_targets.as_ref().map_or((0, false), |(rtvs, dsv)| (rtvs.len(), dsv.is_some()));
+            list.profile_work(kind, pso, crate::host::shader_profile::Targets { extent, colors, depth });
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -4348,12 +4363,14 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            self.profile_graphics(list, "draw", pipeline);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4453,12 +4470,14 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            self.profile_graphics(list, "indexed draw", pipeline);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4779,6 +4798,14 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
+        if list.shader_profile.is_some() {
+            match kind {
+                MESH => self.profile_graphics(list, "indirect mesh", Some(p)),
+                DISPATCH => list.profile_work("indirect dispatch", Some(p), Default::default()),
+                INDEXED => self.profile_graphics(list, "indirect indexed draw", Some(p)),
+                _ => self.profile_graphics(list, "indirect draw", Some(p)),
+            }
+        }
         unsafe {
             list.list.ExecuteIndirect(
                 signature.as_ref(),

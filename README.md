@@ -239,6 +239,16 @@ Prefer scripting, benchmarking, or custom overrides? Use `scripts/play-rdna.ps1`
 
 </details>
 
+### Shader GPU profiling
+
+From the project folder, run the release build with GPU timestamps enabled.
+
+```powershell
+.\scripts\play-rdna.ps1 -More @{ VICTORY_SHADER_GPU_PROFILE = '1'; VICTORY_SCOPED_BARRIERS = '0' } -Log .\shader-gpu-profile.log
+```
+
+Search for `shader GPU profile` in the log. The frame-rate report includes time by work type, the 15 heaviest pass groups and the 15 mesh, pixel and compute hashes with the most inclusive pass time. Graphics pass groups include the pipeline, viewport size and attachment counts. Mesh and pixel shaders in the same draw share its interval, so their rows overlap. Separately submitted work such as copy-queue uploads lies outside these intervals.
+
 ---
 
 ## 🔍 Visual Quality, Honest Status & Known Limitations

@@ -10,7 +10,8 @@
 //!   value whether anything reads the new one or not).
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
-//!   and back, a join of one value) give their operand. Float arithmetic is
+//!   and back, a join of one value, a clamp of an already bounded index)
+//!   give their operand. Float arithmetic is
 //!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
@@ -411,6 +412,37 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// An unsigned upper bound proved from the value's integer operations.
+    /// Stop at unknown operations and only use additions that cannot wrap.
+    pub(crate) fn unsigned_max(&self, v: V, depth: u32) -> Option<u64> {
+        if let Some((_, k)) = self.int_k(v) {
+            return Some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let inst = &self.insts[i as usize];
+        let bits = self.int_bits(inst.ty)?;
+        let upper = |v| self.unsigned_max(v, depth);
+        match &inst.op {
+            Op::Cast(Cast::ZExt, x) => self.int_bits(self.type_of(*x)).map(mask),
+            Op::Bin(Bin::LShr, x, shift) => {
+                let (_, shift) = self.int_k(*shift)?;
+                (shift < u64::from(bits)).then(|| upper(*x).unwrap_or(mask(bits)) >> shift)
+            }
+            Op::Bin(Bin::And, a, b) => upper(*a).into_iter().chain(upper(*b)).min(),
+            Op::Bin(Bin::Add, a, b) => upper(*a)?.checked_add(upper(*b)?).filter(|&max| max <= mask(bits)),
+            Op::Select(_, a, b) => Some(upper(*a)?.max(upper(*b)?)),
+            Op::Call(f, args) => {
+                let [opcode, a, b] = args[..] else { return None };
+                if self.funcs[*f as usize].name != "dx.op.binary.i32" || self.int_k(opcode) != Some((32, 40)) {
+                    return None;
+                }
+                upper(a).into_iter().chain(upper(b)).min()
+            }
+            _ => None,
+        }
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
@@ -635,6 +667,23 @@ impl Module {
                     *changed = true;
                 }
                 None
+            }
+            Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.binary.i32" => {
+                let [opcode, a, b] = args[..] else { return None };
+                if self.int_k(opcode) != Some((32, 40)) {
+                    return None;
+                }
+                // Unsigned minimum with a constant, as used by the heap
+                // index and root SRV table clamps.
+                let (x, limit) = if let Some((32, limit)) = self.int_k(b) {
+                    (a, limit)
+                } else {
+                    (b, self.int_k(a)?.1)
+                };
+                if let Some((32, value)) = self.int_k(x) {
+                    return Some(self.k(ty, 32, value.min(limit)));
+                }
+                self.unsigned_max(x, 6).filter(|&max| max <= limit).map(|_| x)
             }
             Op::Cast(op, x) => {
                 let from = self.type_of(x);
@@ -1349,6 +1398,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn unsigned_minimum_only_drops_a_proven_redundant_clamp() {
+        let Kit { mut m, b, pure, reads, writes } = kit();
+        let (zero, umin, mask, limit, tighter, edge) = (
+            m.i32(0), m.i32(40), m.i32(0x7ff), m.i32(0xfff), m.i32(0x3ff), m.i32(u32::MAX),
+        );
+        let input = m.call(b, reads, vec![zero, zero]);
+        let index = m.bin(b, Bin::And, input, mask);
+        let redundant = m.call(b, pure, vec![umin, index, limit]);
+        let required = m.call(b, pure, vec![umin, index, tighter]);
+        let repeated = m.call(b, pure, vec![umin, required, limit]);
+        let wraps = m.bin(b, Bin::Add, edge, index);
+        let bounded = m.call(b, pure, vec![umin, wraps, limit]);
+        m.call(b, writes, vec![redundant, repeated]);
+        m.call(b, writes, vec![bounded, zero]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        assert_eq!(stores(&m, b), [vec![index, required], vec![bounded, zero]]);
     }
 
     #[test]

@@ -440,6 +440,7 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
+    list.profile_command("indirect clamp");
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
@@ -592,6 +593,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    list.profile_command("batched indirect clamp");
     batch::record_resolved(c, &list.list, (&dst, before), budget.into(), sources, jobs, Some(buffers));
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.

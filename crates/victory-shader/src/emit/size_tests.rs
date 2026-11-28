@@ -129,6 +129,54 @@ const FROM_HEAP: &[u32] = &[
     0x1800_0000,
 ];
 
+#[test]
+fn heap_scalar_load_selects_the_view_or_reads_its_raw_twin() {
+    use super::host::{Dispatch, Host, Root};
+    use super::shader::{CONSTANTS_RAW_HERE, RAW_VIEWS_HERE, SLOT_STRIDES};
+
+    let words = [
+        TABLE,
+        FROM_HEAP,
+        &[0xF424_0104, 0xFA00_0000], // s_buffer_load_dwordx2 s[4:5], s[8:11], 0
+        STORE,
+    ].concat();
+    let build_for = |twins| {
+        let old_twins = RAW_VIEWS_HERE.replace(Some(if twins { 4 } else { 0 }));
+        let old_cbv = CONSTANTS_RAW_HERE.replace(Some(twins));
+        let shader = build(&words, (4, 4));
+        RAW_VIEWS_HERE.set(old_twins);
+        CONSTANTS_RAW_HERE.set(old_cbv);
+        shader.unwrap()
+    };
+    let separate = build_for(false);
+    let twins = build_for(true);
+    assert_eq!(separate.root_srvs, [SLOT_STRIDES]);
+    assert!(twins.root_srvs.is_empty(), "raw twins need no stride lookup");
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; dispatches skipped");
+        return;
+    };
+    let data = [0xdead_beef, 0xff00_1783];
+    let filler = || View::Cbv(&[0]);
+    let raw = || View::Buffer { data: &data, stride: Stride::Raw };
+    let dispatch = |shader: &HostShader, views: &[View], stride: Option<u32>| {
+        let (root, pso) = host.compute_pipeline(shader).unwrap();
+        let mut roots = vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))];
+        if let Some(stride) = stride {
+            roots.push((1, Root::View { srv: true, data: vec![0, stride] }));
+        }
+        let got = host.dispatch(&root, &pso, &Dispatch {
+            roots, views, samplers: &[], groups: [1, 1, 1],
+        }).unwrap();
+        assert_eq!(got[0], data);
+    };
+    dispatch(&separate, &[filler(), raw(), View::RawUav(2)], Some(4));
+    dispatch(&separate, &[filler(), View::Cbv(&data), View::RawUav(2)], Some(0));
+    dispatch(&twins, &[filler(), View::Cbv(&data), filler(), filler(), filler(), raw(), View::RawUav(2)], None);
+}
+
 /// `s_load_dwordx4 s[8:11], s[2:3], 0`, then the record count in s4 and 0
 /// in s5.
 const COUNT: &[u32] = &[

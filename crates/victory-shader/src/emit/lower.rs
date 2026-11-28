@@ -6768,66 +6768,76 @@ impl<'a> Lower<'a> {
         // The host's table of strides by heap slot tells a buffer view
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
-        let picked = match kind {
-            None => self.slot_stride(src)?,
-            Some(_) => None,
-        };
-        if let Some(stride) = picked {
+        if kind.is_none() && self.heap_slot_source(src).is_some() {
+            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            let wide = Self::wide_loads();
+            // With raw CBV twins, either descriptor kind uses the same
+            // handle. Widen the scalar branch only when its individual
+            // 32-bit offsets cannot wrap (or it already used wide loads).
+            if as_raw
+                && (wide || count == 1 || self.s.m.unsigned_max(addr, 6)
+                    .is_some_and(|max| max <= u64::from(u32::MAX - 4 * (count - 1))))
+            {
+                let h = self.handle(site, src, false, (11, 0))?;
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
+
+            let stride = self.slot_stride(src)?.ok_or("a picked buffer without a stride slot")?;
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
-            let at = self.begin_guarded(Some(is_buffer));
+            let buffer = self.s.m.new_block();
+            let constant = self.s.m.new_block();
+            let join = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::CondBr(is_buffer, buffer, constant));
+            self.cur = buffer;
             let h = self.handle(site, src, false, (11, 0))?;
-            let mut raw = Vec::new();
-            let wide = Self::wide_loads();
-            if wide {
-                let dwords = self.raw_dwords(h, addr, count);
-                raw.extend(dwords.into_iter().map(|x| (x, zero)));
-            }
-            for k in 0..if wide { 0 } else { count } {
+            let raw = if wide {
+                self.raw_dwords(h, addr, count)
+            } else {
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
-            let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
-            // (Renderer port 5: the twin of a constant buffer's slot is a
-            // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+                (0..count).map(|k| {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    let x = self.s.m.extract(b, r, 0);
+                    self.as_int(x)
+                }).collect()
+            };
+            let buffer_end = self.cur;
+            self.s.m.terminate(buffer_end, Term::Br(join));
+            self.cur = constant;
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
                 self.handle(site, src, false, (13, 0x1_0000))?
             };
-            let mut both = Vec::new();
-            let dwords = if as_raw { self.raw_dwords(h, addr, raw.len() as u32) } else { Vec::new() };
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let x = match dwords.get(k) {
-                    Some(&x) => x,
-                    None => {
-                        let off = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(b, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
-                    }
-                };
-                both.push((x, r));
-            }
-            let both = self.end_guarded(at, &both);
-            for (k, x) in both.into_iter().enumerate() {
+            let cbv = if as_raw {
+                self.raw_dwords(h, addr, count)
+            } else {
+                (0..count).map(|k| {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(self.cur, Bin::Add, addr, off);
+                    self.cbuffer_dword(h, a)
+                }).collect()
+            };
+            let constant_end = self.cur;
+            self.s.m.terminate(constant_end, Term::Br(join));
+            self.cur = join;
+            for (k, (from_buffer, from_constant)) in raw.into_iter().zip(cbv).enumerate() {
+                let x = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(x, vec![(from_buffer, buffer_end), (from_constant, constant_end)]);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -6849,7 +6859,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
+            if Self::wide_loads() && !(size && root) {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -8200,26 +8210,24 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    fn heap_slot_source(&self, src: &Source) -> Option<(Site, u8)> {
+        let Source::Loaded { load, first } = *src else { return None };
+        let a = self.scalar.get(&load)?;
+        (self.x.native.layout.get(a.param)?.root == RootType::ResourceHeap).then_some((load, first))
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
+        let Some((load, first)) = self.heap_slot_source(src) else {
             return Ok(None);
         };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
+        let key = (self.cur, load, first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
         }
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
+        let slot = self.heap_index(load, first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -12441,7 +12449,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
-            let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+            let dword_mask = self.s.m.i32(!3);
+            let aligned = self.s.m.bin(c, Bin::And, byte, dword_mask);
             let shift = self.s.m.bin(c, Bin::Shl, within, k3);
             let four = self.s.m.i32(4);
             let next = self.s.m.bin(c, Bin::Add, aligned, four);
@@ -12472,11 +12481,12 @@ impl<'a> Lower<'a> {
                     let high = self.s.m.select(c, straddles, high, zero);
                     x = self.s.m.bin(c, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(c, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
                     x = self.s.m.bin(c, Bin::Shl, x, up);
                     x = self.s.m.bin(c, Bin::AShr, x, up);
+                } else {
+                    x = self.s.m.bin(c, Bin::And, x, ones);
                 }
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");

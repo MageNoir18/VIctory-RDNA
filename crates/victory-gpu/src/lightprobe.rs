@@ -238,6 +238,7 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
     let stats = crate::ambient::probe_buffers();
     let words = [(n % RING) as u32, crate::ambient::CELLS_AT, u32::from(stats.is_some()), 0];
     list.keep(&pass.ring);
+    list.profile_command("exposure probe");
     let l = &list.list;
     // SAFETY: an open list with the views' heap set; buffers kept.
     unsafe {
@@ -272,6 +273,7 @@ pub(crate) fn after_lux(list: &HostList, input: D3D12_GPU_DESCRIPTOR_HANDLE, out
     let n = ASKED.load(Relaxed).saturating_sub(1);
     let words = [(n % RING) as u32, 0, 0, 0];
     list.keep(&pass.ring);
+    list.profile_command("lux probe");
     let l = &list.list;
     // SAFETY: as in `after_exposure`.
     unsafe {

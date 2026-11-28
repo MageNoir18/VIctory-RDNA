@@ -121,7 +121,7 @@ if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) {
     exit 1
 }
 
-# 3. Clean stale VICTORY_* vars from the shell (keep user path overrides).
+# 3. Clean stale VICTORY_* vars from the shell (keep the preset's overrides).
 $presetPath = Join-Path $PSScriptRoot 'rdna-preset.json'
 $preset = Get-Content -LiteralPath $presetPath -Raw | ConvertFrom-Json
 foreach ($entry in @(Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $preset.keep })) {

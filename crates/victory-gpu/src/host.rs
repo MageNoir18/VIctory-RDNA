@@ -1350,6 +1350,7 @@ pub(crate) struct HostList {
     prelude: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    pub(crate) shader_profile: Option<Box<Mutex<shader_profile::Recording>>>,
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
@@ -3916,6 +3917,7 @@ mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) mod spans;
+pub(crate) mod shader_profile;
 pub(crate) mod release;
 mod refresh_ranges;
 use refresh_ranges::RefreshRanges;
@@ -4339,6 +4341,7 @@ impl Host {
                 twins_writing: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
+                shader_profile: shader_profile::enabled().then(Box::default),
                 #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
@@ -5190,6 +5193,9 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    self.collect_shader_profile(
+                        flight.fence, flight.number, flight.order.iter().map(|&i| flight.lists[i].host()),
+                    );
                     {
                         let guards: Vec<_> = flight.lists.iter().map(|l| l.host().deferred()).collect();
                         let texture_backs: Vec<&crate::texback::Back> =
@@ -5680,6 +5686,9 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                        self.collect_shader_profile(
+                            flight.fence, flight.number, flight.order.iter().map(|&i| flight.lists[i].host()),
+                        );
                         {
                             let guards: Vec<_> = flight.lists.iter().map(|l| l.host().deferred()).collect();
                             let texture_backs: Vec<&crate::texback::Back> =
@@ -6205,6 +6214,7 @@ impl Host {
             let _ = (_i, started);
         }
         let _ = &firsts;
+        self.collect_shader_profile(*submitted, this_submission, runs.iter().copied());
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission, None);
         let gpu = prepared.elapsed();
@@ -6653,6 +6663,9 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        if let Some(profile) = &self.shader_profile {
+            profile.lock().unwrap_or_else(|e| e.into_inner()).tail(&self.list);
+        }
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -6662,6 +6675,9 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        if let Some(profile) = &self.shader_profile {
+            profile.lock().unwrap_or_else(|e| e.into_inner()).resolve(&self.list);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6709,6 +6725,9 @@ impl HostList {
 
     pub(crate) fn reset_recycled(&self, release: Option<&mut release::Batch>) {
         self.changed_something();
+        if let Some(profile) = &self.shader_profile {
+            profile.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -9921,6 +9940,7 @@ impl Meter {
             upq::line(frames);
             rec::line(frames);
             spans::line(frames);
+            shader_profile::line(frames);
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
