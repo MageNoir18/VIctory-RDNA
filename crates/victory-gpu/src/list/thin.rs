@@ -883,6 +883,32 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// Whether the immediately following command overwrites all of this state.
+/// Other operations, including barriers and chunk boundaries, are fences.
+#[inline]
+fn overwritten(op: u64, words: &[u64], next: &[u64]) -> bool {
+    use Plain::*;
+    let Some(&header) = next.first() else { return false };
+    if header & 0xffff != op {
+        return false;
+    }
+    match op {
+        VIEWPORTS | SCISSORS | BLEND_FACTOR => true,
+        n if n == STENCIL_REF as u64 || n == DEPTH_BOUNDS as u64 => true,
+        n if n == SET_PIPELINE as u64 => true,
+        n if n == COMPUTE_TABLE as u64 || n == GRAPHICS_TABLE as u64 => words[0] == next[1],
+        n if n == COMPUTE_CONSTANT as u64 || n == GRAPHICS_CONSTANT as u64 => {
+            words[0] == next[1] && words[2] == next[3]
+        }
+        COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+            let (slot, from) = (words[0] as u32, words[0] >> 32);
+            let (next_slot, next_from) = (next[1] as u32, next[1] >> 32);
+            slot == next_slot && next_from <= from && from + words[1] <= next_from + next[2]
+        }
+        _ => false,
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate<const PROFILE: bool>(list: This, stream: &[u64], left: impl Fn() -> bool, timings: &mut [OpTime]) -> (u64, bool) {
@@ -897,6 +923,13 @@ fn translate<const PROFILE: bool>(list: This, stream: &[u64], left: impl Fn() ->
             skip = left();
         }
         if skip && op != UPLOAD && op != CLOSE && op != RESET {
+            continue;
+        }
+        if overwritten(op, w, &stream[i..]) {
+            if op == Plain::SET_PIPELINE as u64 {
+                // First-bind shader diagnostics also apply to dead binds.
+                crate::pipeline::bound(w[0] as This);
+            }
             continue;
         }
         let _timer = if PROFILE {
@@ -1074,6 +1107,20 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_state_only_skips_fully_overwritten_slots_and_ranges() {
+        let command = |op: u64, len: u64| op | len << 16;
+        let table = Plain::GRAPHICS_TABLE as u64;
+        assert!(overwritten(table, &[4, 32], &[command(table, 2), 4, 64]));
+        assert!(!overwritten(table, &[4, 32], &[command(table, 2), 5, 64]));
+        let constants = COMPUTE_CONSTANTS;
+        let old = [4 | 2 << 32, 3];
+        assert!(overwritten(constants, &old, &[command(constants, 6), 4 | 1 << 32, 5]));
+        assert!(!overwritten(constants, &old, &[command(constants, 3), 4 | 3 << 32, 2]));
+        assert!(!overwritten(constants, &old, &[command(BARRIER, 1), 1]));
+        assert!(!overwritten(constants, &old, &[]));
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

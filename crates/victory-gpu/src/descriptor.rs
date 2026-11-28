@@ -441,8 +441,15 @@ pub(crate) fn sync_heaps() {
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);
             }
-            for page in crate::port_descriptors::to_check(frame) {
-                parts.push((page.max(start as usize), (page + crate::watch::PAGE).min(end as usize), true));
+            let pages = crate::port_descriptors::to_check(frame);
+            if !pages.is_empty() {
+                let mut fallback = Vec::with_capacity(pages.len());
+                for page in pages {
+                    let from = page.max(start as usize);
+                    let to = (page + crate::watch::PAGE).min(end as usize);
+                    append_unmarked(&parts, from, to, &mut fallback);
+                }
+                parts.extend(fallback);
             }
         } else {
             let began = std::time::Instant::now();
@@ -474,6 +481,7 @@ pub(crate) fn sync_heaps() {
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
+            let mut other = 0;
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -541,14 +549,19 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if check {
+                    let tag = word(0);
+                    let view = !samplers && tag == VIEW_TAG;
+                    let tabled = view && host.copied_tabled(index, frame);
+                    if check && view {
                         // Renderer port #2's fallback: what no mark told of.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
+                        crate::port_descriptors::missed(index, start + u64::from(index) * step, tabled);
+                    } else if check {
+                        other += 1;
                     }
-                    if !samplers && word(0) == VIEW_TAG {
+                    if view {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
+                        if tabled {
                             out.tabled += 1;
                             continue;
                         }
@@ -564,14 +577,14 @@ pub(crate) fn sync_heaps() {
                     // No view, in a slot that shows none: nothing to make or
                     // unmake (32,000 of 41,000 a frame on the water, run
                     // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    if tag != VIEW_TAG && host.shows_none(index) {
                         out.nothing += 1;
                         continue;
                     }
                     out.make.push(index);
                     out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
+                    } else if tag != VIEW_TAG {
                         0
                     } else if word(2) >> KIND_SHIFT == 0 {
                         1
@@ -584,6 +597,7 @@ pub(crate) fn sync_heaps() {
                     crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
                 }
             }
+            crate::port_descriptors::changed_other(other);
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         phase.end();
@@ -807,6 +821,28 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// Appends only the portions of this fallback page not already covered by
+/// sorted marked runs. This also keeps the parallel record writers disjoint.
+#[cfg(windows)]
+fn append_unmarked(marked: &[(usize, usize, bool)], mut from: usize, end: usize, out: &mut Vec<(usize, usize, bool)>) {
+    let first = marked.partition_point(|&(_, to, _)| to <= from);
+    for &(lo, hi, _) in &marked[first..] {
+        if lo >= end {
+            break;
+        }
+        if from < lo {
+            out.push((from, lo, true));
+        }
+        from = hi;
+        if from >= end {
+            return;
+        }
+    }
+    if from < end {
+        out.push((from, end, true));
+    }
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -1841,6 +1877,16 @@ pub(crate) fn test_view_heap(count: u32) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn marked_runs_and_fallback_pages_do_not_scan_the_same_slots() {
+        let marked = [(0, 48, false), (64, 96, false), (112, 192, false)];
+        let mut out = Vec::new();
+        super::append_unmarked(&marked, 32, 128, &mut out);
+        super::append_unmarked(&marked, 128, 176, &mut out);
+        super::append_unmarked(&marked, 192, 224, &mut out);
+        assert_eq!(out, [(48, 64, true), (96, 112, true), (192, 224, true)]);
+    }
     use super::*;
     use crate::object::{S_OK, slot};
 

@@ -447,7 +447,8 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
         return;
     }
     let frame = crate::frame::current();

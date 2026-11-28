@@ -1220,11 +1220,12 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    copy_generation: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
     /// When the host copy was last asked for (`crate::host::moment`),
-    /// written under `made`'s lock.
+    /// written when a caller takes a strong reference.
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
@@ -1237,6 +1238,13 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+fn next_copy_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1447,6 +1455,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
+    r.host.copy_generation.store(next_copy_generation(), std::sync::atomic::Ordering::SeqCst);
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
@@ -2194,6 +2203,9 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            // A cache reader either sees this change or already owns a
+            // strong reference before the strong-count check below.
+            r.host.copy_generation.store(next_copy_generation(), std::sync::atomic::Ordering::SeqCst);
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2492,10 +2504,42 @@ pub(crate) fn is_resource(this: This) -> bool {
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::{Weak, atomic::{Ordering, fence}};
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    let resource = resource(this);
+    if resource.desc.dimension == BUFFER {
+        return None;
+    }
+    let host = &resource.host;
+    const SLOTS: usize = 128;
+    type Cached = (u64, Weak<HostTexture>);
+    thread_local! {
+        static COPIES: std::cell::RefCell<[Cached; SLOTS]> =
+            std::cell::RefCell::new(std::array::from_fn(|_| (0, Weak::new())));
+    }
+    let index = ((this as usize >> 4).wrapping_mul(0x9e37_79b9) >> 9) % SLOTS;
+    let generation = host.copy_generation.load(Ordering::SeqCst);
+    if let Some(copy) = COPIES.with(|cache| {
+        let cache = cache.borrow();
+        let (stamp, copy) = &cache[index];
+        (*stamp == generation).then(|| copy.upgrade()).flatten()
+    }) {
+        fence(Ordering::SeqCst);
+        if host.copy_generation.load(Ordering::SeqCst) == generation {
+            let now = crate::host::moment();
+            if host.used.load(Ordering::Relaxed) != now {
+                host.used.store(now, Ordering::Relaxed);
+            }
+            return Some(copy);
+        }
+    }
+    let (copy, _) = hosted(this, true)?;
+    if host.copy_generation.load(Ordering::SeqCst) == generation {
+        COPIES.with(|cache| cache.borrow_mut()[index] = (generation, std::sync::Arc::downgrade(&copy)));
+    }
+    Some(copy)
 }
 
 /// A title texture's host copy if it is made; not made here.
@@ -2785,6 +2829,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            copy_generation: std::sync::atomic::AtomicU64::new(next_copy_generation()),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

@@ -396,10 +396,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
     }
+    start(p, REQUESTED);
+    wait(p, crate::frame::current());
     p.made.get()?.as_ref()
 }
 

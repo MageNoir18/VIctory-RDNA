@@ -3918,6 +3918,19 @@ impl State {
         }
         let mut sample = table_ns.map(|ns| (ns, std::time::Instant::now()));
         let stage = usize::from(compute);
+        let current = &self.table_bindings[stage][0];
+        if current.plan == plan.id && current.snapshots == [0; 4] {
+            // The table already binds the title heap. Visit its declarations
+            // for mirroring and resource tracking without moving bindings
+            // out of the cache or entering the snapshot path.
+            for (g, entry) in &plan.direct {
+                if let Some(binding) = self.table_bindings[stage][0].entries[*g] {
+                    self.table_entry(list, entry, binding);
+                }
+            }
+            mark_table(&mut sample, TablePhase::Direct);
+            return Few::default();
+        }
         let cache = &mut self.table_bindings[stage];
         let index = cache.iter().position(|bindings| bindings.plan == plan.id)
             .or_else(|| cache.iter().position(|bindings| bindings.plan == 0))

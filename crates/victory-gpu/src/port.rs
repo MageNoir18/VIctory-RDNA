@@ -197,6 +197,29 @@ static HIGH_BYTES: AtomicU64 = AtomicU64::new(0);
 static HIGH_PLACED: AtomicU64 = AtomicU64::new(0);
 static HIGH_REFUSED: AtomicU64 = AtomicU64::new(0);
 static HIGH_FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// Private, multiple sections, discontinuous section offsets, holes, unknown.
+static SECTION_FAILED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn refused_section(at: u64, cover: Cover) -> &'static str {
+    let (index, reason) = match cover {
+        Cover::MultipleSections => (1, "multiple sections"),
+        Cover::Scattered => (2, "discontinuous section offsets"),
+        Cover::Holes => (3, "holes between tracked views"),
+        _ => {
+            // SAFETY: VirtualQuery only examines the address and fills a
+            // plain output structure, even if the address is unmapped.
+            let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let found = unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            if found != 0 && info.Type == mem::MEM_PRIVATE {
+                (0, "private memory at aligned start")
+            } else {
+                (4, "no tracked section at aligned start")
+            }
+        }
+    };
+    SECTION_FAILED[index].fetch_add(1, Ordering::Relaxed);
+    reason
+}
 
 fn high_limit() -> Option<u64> {
     static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
@@ -284,7 +307,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool, card: bool) -> Optio
                     total
                 }
             };
-            if n <= 8 || n.is_power_of_two() {
+            if n <= 8 || n.is_power_of_two() || limit.is_some() && len >= 8 << 20 {
                 tracing::warn!(
                     start = format_args!("{start:#x}"),
                     len,
@@ -350,6 +373,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64, budgeted: bool) -> Resu
     let (first, bytes, section, offset) = if at >= LOW {
         match cover(at as usize, len) {
             Cover::Run(section, offset) => (at as usize, len, section, offset),
+            other if budgeted => return Err((3, refused_section(at, other).to_owned())),
             other => return Err((3, format!("not one stretch of a section: {other:?}"))),
         }
     } else {
@@ -495,6 +519,11 @@ pub(crate) fn log(frames: f64) {
             placed = HIGH_PLACED.load(Ordering::Relaxed),
             over_budget = HIGH_REFUSED.load(Ordering::Relaxed),
             section_refused = HIGH_FAILED[0].load(Ordering::Relaxed),
+            section_private = SECTION_FAILED[0].load(Ordering::Relaxed),
+            section_multiple = SECTION_FAILED[1].load(Ordering::Relaxed),
+            section_discontinuous = SECTION_FAILED[2].load(Ordering::Relaxed),
+            section_holes = SECTION_FAILED[3].load(Ordering::Relaxed),
+            section_unknown = SECTION_FAILED[4].load(Ordering::Relaxed),
             uncommitted = HIGH_FAILED[1].load(Ordering::Relaxed),
             heap_refused = HIGH_FAILED[2].load(Ordering::Relaxed),
             placement_refused = HIGH_FAILED[3].load(Ordering::Relaxed),

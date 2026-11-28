@@ -512,8 +512,10 @@ pub(crate) enum Cover {
     None,
     /// Views hold a part of it only.
     Holes,
-    /// Views hold all of it, from more than one place.
+    /// Views hold all of it, with discontinuous offsets of one section.
     Scattered,
+    /// Views hold all of it, from multiple sections.
+    MultipleSections,
     /// All of it is one run of one section: the section and the offset of
     /// `at` in it.
     Run(usize, u64),
@@ -525,15 +527,22 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
         return Cover::None;
     };
     let first = (section, offset + (at - base) as u64);
-    let (mut reached, mut one) = (base + bytes, true);
+    let (mut reached, mut single_section, mut consecutive) = (base + bytes, true, true);
     while reached < end {
         let Some(&(bytes, s, o)) = views.get(&reached) else {
             return Cover::Holes;
         };
-        one &= s == first.0 && o == first.1 + (reached - at) as u64;
+        single_section &= s == first.0;
+        consecutive &= o == first.1 + (reached - at) as u64;
         reached += bytes;
     }
-    if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
+    if !single_section {
+        Cover::MultipleSections
+    } else if consecutive {
+        Cover::Run(first.0, first.1)
+    } else {
+        Cover::Scattered
+    }
 }
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
@@ -1138,7 +1147,7 @@ const KINDS: [&str; 6] = [
 fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     match cover(at, len) {
         Cover::Run(..) => return 1,
-        Cover::Scattered => return 2,
+        Cover::Scattered | Cover::MultipleSections => return 2,
         Cover::Holes => return 3,
         Cover::None => {}
     }
@@ -1367,6 +1376,8 @@ pub(crate) mod tests {
         assert_eq!(cover_in(&views, at + 6 * K64, 3 * K64), Cover::Holes);
         assert_eq!(cover_in(&views, at + 7 * K64, K64), Cover::None);
         assert_eq!(cover_in(&views, at - K64, 2 * K64), Cover::None);
+        views.insert(at + 6 * K64, (K64, 10, 3 * K64 as u64));
+        assert_eq!(cover_in(&views, at, 7 * K64), Cover::MultipleSections);
     }
 
     /// The stretch around a run: views on both sides that follow in memory

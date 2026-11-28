@@ -5194,13 +5194,10 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How often [`BUFFERS`] was taken to be changed.
+/// Changes that can invalidate an address lookup, published under the write lock.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers.
@@ -5224,7 +5221,8 @@ fn quick_find() -> bool {
 }
 
 fn found_at(address: u64, len: u64) -> usize {
-    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let key = address ^ address.rotate_right(16) ^ len.rotate_right(8);
+    let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (h >> 54) as usize % FOUND_MOST
 }
 
@@ -5259,7 +5257,9 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -5270,14 +5270,16 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map.remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -5307,8 +5309,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64, high: bool) -> u64 {
         // Port regions cover at most 512 MiB, so use an address bound when
         // a budgeted region was invalidated.
         let (first, limit) = if high { (at.saturating_sub(crate::port::MOST), usize::MAX) } else { (0, 256) };
+        let mut invalidated = false;
         for (_, entry) in map.range_mut((first, 0)..(end, 0)).rev().take(limit) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                if !invalidated {
+                    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+                    invalidated = true;
+                }
                 gone.extend(entry.shadow.take());
             }
         }
@@ -5469,10 +5476,16 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Port 1B can admit the large high buffers that normally get a VRAM shadow.
         if let Some(placed) = crate::port::place_for(key.0, len, false, big) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            if quick && let Some(shadow) = &entry.shadow {
+                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+            }
             return entry.shadow.clone();
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            if quick && let Some(shadow) = &entry.shadow {
+                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+            }
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
@@ -5521,6 +5534,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         entry.shadow = Some(shadow);
+    }
+    if quick && let Some(shadow) = &entry.shadow {
+        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
     }
     entry.shadow.clone()
 }
@@ -6088,7 +6104,7 @@ mod window_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

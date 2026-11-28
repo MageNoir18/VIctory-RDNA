@@ -335,11 +335,7 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
 
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
-pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
-    if !view {
-        CHECKED[2].fetch_add(1, Relaxed);
-        return;
-    }
+pub(crate) fn missed(index: u32, handle: u64, tabled: bool) {
     if tabled {
         // A draw read it through a table lately: the draw makes it anyway.
         CHECKED[5].fetch_add(1, Relaxed);
@@ -372,6 +368,12 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
 }
 
+pub(crate) fn changed_other(count: u64) {
+    if count != 0 {
+        CHECKED[2].fetch_add(count, Relaxed);
+    }
+}
+
 /// The runtime's own `memcpy` and `memmove` ([`import`]).
 static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
@@ -379,7 +381,7 @@ static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
-/// the switch, its `memcpy` and `memmove` mark the view records they copy
+/// the switch, its `memcpy` and `memmove` mark the records they copy
 /// into the heap (the fallback of run port2-2 found ~250 view records a
 /// frame on 16 pages that the six stores had not told of, the last writers
 /// of their blocks the runtime's `memcpy` among them).
@@ -416,26 +418,10 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
-    let len = MARKS.len.load(Acquire);
-    if len != 0 && n >= 4 {
-        let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
-            COPIES[0].fetch_add(1, Relaxed);
-            // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
-            let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
-                // SAFETY: just written by the copy, inside the heap.
-                if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
-                    mark_slot(slot as usize);
-                    marked += 1;
-                }
-                slot += 1;
-            }
-            COPIES[1].fetch_add(marked, Relaxed);
-        }
+    let marked = mark_range(to as u64, n as u64);
+    if marked != 0 {
+        COPIES[0].fetch_add(1, Relaxed);
+        COPIES[1].fetch_add(marked, Relaxed);
     }
     out
 }
@@ -479,25 +465,25 @@ fn mark_range(to: u64, n: u64) -> u64 {
         return 0;
     }
     let start = MARKS.start.load(Relaxed);
-    let (lo, hi) = (to.max(start), to.saturating_add(n).min(start + len));
+    let to_end = to.saturating_add(n);
+    if to >= start + len || to_end <= start {
+        return 0;
+    }
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref() else { return 0 };
+    let start = a.start;
+    let (lo, hi) = (to.max(start), to_end.min(start + a.count as u64 * 32));
     if lo >= hi {
         return 0;
     }
-    let (first, last) = ((lo - start) / 32, (hi - 1 - start) / 32);
-    for slot in first..=last {
-        mark_slot(slot as usize);
+    let (first, end) = (((lo - start) / 32) as usize, ((hi - start).div_ceil(32)) as usize);
+    for chunk in first / CHUNK..=(end - 1) / CHUNK {
+        for slot in &a.slots[first.max(chunk * CHUNK)..end.min((chunk + 1) * CHUNK)] {
+            slot.store(1, Release);
+        }
+        a.chunks[chunk].store(1, Release);
     }
-    last - first + 1
-}
-
-/// Marks slot `slot` of the marked heap (in it: checked by the caller).
-#[inline]
-fn mark_slot(slot: usize) {
-    // SAFETY: the maps are leaked, as long as the length says.
-    unsafe {
-        (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        (*MARKS.chunks.load(Relaxed).add(slot / CHUNK)).store(1, Release);
-    }
+    (end - first) as u64
 }
 
 /// Our own calls' marks since the last line.
