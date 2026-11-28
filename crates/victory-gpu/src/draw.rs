@@ -26,16 +26,17 @@ use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
+    id: u64,
     groups: Vec<TableGroup>,
     // Direct entries can interleave slots. Preserve their declaration order
     // when recording resource reads, writes, and transitions.
-    direct: Vec<(usize, usize)>,
+    direct: Vec<(usize, UsedResource)>,
+    cbvs: [u64; 4],
+    uavs: [u64; 4],
 }
 
 struct TableGroup {
     slot: u8,
-    has_cbv: bool,
-    has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
@@ -50,7 +51,17 @@ struct TableBinding {
     /// Byte offset of the table in the heap when all its direct entries
     /// fall in that heap.
     direct_base: Option<u64>,
-    snapshot: bool,
+}
+
+#[derive(Default)]
+struct TableBindings {
+    plan: u64,
+    entries: Vec<Option<TableBinding>>,
+    snapshots: [u64; 4],
+}
+
+fn table_bit(group: usize) -> (usize, u64) {
+    (group / 64, 1 << (group % 64))
 }
 
 impl TablePlan {
@@ -66,8 +77,6 @@ impl TablePlan {
             .iter()
             .map(|&slot| TableGroup {
                 slot,
-                has_cbv: false,
-                has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
@@ -75,15 +84,21 @@ impl TablePlan {
             })
             .collect();
         let mut direct = Vec::new();
+        let mut cbvs = [0; 4];
+        let mut uavs = [0; 4];
         for &u in used.iter().filter(|u| u.root == RootType::Table) {
             let i = slots
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
             let group = &mut groups[i];
-            group.has_cbv |= u.kind == ResourceType::Cbv;
-            group.has_uav |= u.kind == ResourceType::Uav;
+            let (word, bit) = table_bit(i);
+            match u.kind {
+                ResourceType::Cbv => cbvs[word] |= bit,
+                ResourceType::Uav => uavs[word] |= bit,
+                _ => {}
+            }
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
-            direct.push((i, group.entries.len()));
+            direct.push((i, u));
             group
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
@@ -93,7 +108,8 @@ impl TablePlan {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
-        Self { groups, direct }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), groups, direct, cbvs, uavs }
     }
 }
 
@@ -634,6 +650,7 @@ pub(crate) struct State {
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     snapshot_copies: crate::descriptor::host::SnapshotCopies,
+    table_bindings: [TableBindings; 2],
     table_reads: TableReads,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -697,7 +714,7 @@ impl State {
     }
 
     fn mark_tables_done(&mut self) -> bool {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.fresh_tables.is_empty() {
             return false;
         }
         if self.tables_gone {
@@ -1428,6 +1445,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.table_bindings.iter_mut().for_each(|tables| tables.plan = 0);
         self.heaps = [0; 2];
         self.bound_heaps = [None; 2];
         for &h in heaps {
@@ -1449,14 +1467,20 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        if matches!(self.roots_ref(compute).get(slot as usize), Some(Root::Table(old)) if *old == handle) {
+            return;
+        }
+        self.table_bindings[usize::from(compute)].plan = 0;
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        self.table_root_overwritten(compute, slot);
         set(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        self.table_root_overwritten(compute, slot);
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -3805,6 +3829,12 @@ impl State {
         }
     }
 
+    fn table_root_overwritten(&mut self, compute: bool, slot: u32) {
+        if matches!(self.roots_ref(compute).get(slot as usize), Some(Root::Table(_))) {
+            self.table_bindings[usize::from(compute)].plan = 0;
+        }
+    }
+
     fn table_entry(&mut self, list: &HostList, u: &UsedResource, binding: TableBinding) {
         let offset = u64::from(u.table_offset_dwords) * 4;
         let Some(handle) = binding.table.checked_add(offset) else {
@@ -3870,29 +3900,52 @@ impl State {
         table_ns: Option<&mut [u64; TablePhase::Count as usize]>,
     ) -> Few<(u8, u32), 16> {
         let mut sample = table_ns.map(|ns| (ns, std::time::Instant::now()));
-        let mut bindings = Few::<Option<TableBinding>, 16>::default();
-        let roots = self.roots_ref(compute);
-        for group in &plan.groups {
-            let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
-                bindings.push(None);
-                continue;
-            };
-            let heap = self.heap_of(table).and_then(|heap| Some((heap, heap.host()?)));
-            let (snapshot, direct_base) = match heap {
-                Some((heap, host)) if !group.has_cbv => group.binding_span(heap, host.count(), table),
-                _ => (group.has_cbv, None),
-            };
-            bindings.push(Some(TableBinding { table, heap, direct_base, snapshot }));
+        let stage = usize::from(compute);
+        let mut bindings = std::mem::take(&mut self.table_bindings[stage]);
+        if bindings.plan != plan.id {
+            bindings.plan = plan.id;
+            bindings.entries.clear();
+            bindings.snapshots = [0; 4];
+            let roots = self.roots_ref(compute);
+            for (g, group) in plan.groups.iter().enumerate() {
+                let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
+                    bindings.entries.push(None);
+                    continue;
+                };
+                let (word, bit) = table_bit(g);
+                let cbv = plan.cbvs[word] & bit != 0;
+                let heap = self.heap_of(table).and_then(|heap| Some((heap, heap.host()?)));
+                let (snapshot, direct_base) = match heap {
+                    Some((heap, host)) if !cbv => group.binding_span(heap, host.count(), table),
+                    _ => (cbv, None),
+                };
+                if snapshot {
+                    bindings.snapshots[word] |= bit;
+                }
+                bindings.entries.push(Some(TableBinding { table, heap, direct_base }));
+            }
         }
-        for &(g, e) in &plan.direct {
-            if let Some(binding) = bindings[g] && !binding.snapshot {
-                self.table_entry(list, &plan.groups[g].entries[e], binding);
+        for (g, entry) in &plan.direct {
+            let (word, bit) = table_bit(*g);
+            if bindings.snapshots[word] & bit == 0 && let Some(binding) = bindings.entries[*g] {
+                self.table_entry(list, entry, binding);
             }
         }
         mark_table(&mut sample, TablePhase::Direct);
         let mut made = Few::default();
-        for (group, binding) in plan.groups.iter().zip(bindings.iter()) {
-            let Some(TableBinding { table, heap: Some((heap, host)), snapshot: true, .. }) = *binding else {
+        let snapshots = bindings.snapshots.into_iter().enumerate().flat_map(|(word, mut mask)| {
+            std::iter::from_fn(move || {
+                if mask == 0 {
+                    return None;
+                }
+                let next = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                Some(word * 64 + next)
+            })
+        });
+        for g in snapshots {
+            let group = &plan.groups[g];
+            let Some(TableBinding { table, heap: Some((heap, host)), .. }) = bindings.entries[g] else {
                 continue;
             };
             let slot = group.slot;
@@ -3933,14 +3986,38 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = TableReader {
-                plan: std::ptr::from_ref(plan) as usize,
-                entries: plan.direct.len(),
+                plan: plan.id,
                 slot,
                 stores: STORES.get(),
                 depth: TESTED_DEPTH.get().0,
             };
             let revision = crate::descriptor::view_revision();
-            let once = ready_once() && selected.is_empty() && !group.has_uav;
+            let (word, bit) = table_bit(g);
+            let writes = plan.uavs[word] & bit != 0;
+            let once = ready_once() && selected.is_empty() && !writes;
+            let share = share_tables() && group.indexed.is_empty() && !writes && n <= 64;
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            if share && !self.fresh_tables.contains_key(&key)
+                && let Some(shared) = shared_tables((host.heap.as_raw() as usize, key), |tables| {
+                    tables.get(&(host.heap.as_raw() as usize, key))
+                        .and_then(std::sync::Weak::upgrade)
+                }).filter(|shared| shared.matches(table, revision))
+            {
+                if let Some(title) = title_first {
+                    for (i, entry) in shared.slots.iter().enumerate() {
+                        let k = i as u32;
+                        host.slot_tabled(title + k);
+                        if matches!(entry.backing, SharedBacking::Texture(..)) {
+                            let read = group.entry(k).is_some();
+                            host.texture_slot_tabled(title + k, read);
+                            if read {
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
+                        }
+                    }
+                }
+                self.fresh_tables.insert(key, FreshTable::new(shared.first, Some(shared)));
+            }
             let known = self.fresh_tables.get_mut(&key);
             mark_table(&mut sample, TablePhase::Lookup);
             if let Some(known) = known {
@@ -4006,12 +4083,9 @@ impl State {
                 mark_table(&mut sample, TablePhase::Create);
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, revision: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            let mut shared_slots = share.then(Vec::new);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -4027,6 +4101,9 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            if list_views {
+                crate::descriptor::host::begin_listed_snapshot();
+            }
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -4043,7 +4120,14 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 let handle = table + u64::from(k) * 32;
                 let record = crate::descriptor::record_at(handle);
-                let use_view = |view: &View, listed: &mut crate::descriptor::host::Listed| {
+                let use_view = |view: &View, listed: &mut crate::descriptor::host::Listed, stamp| {
+                    if let Some(slots) = &mut shared_slots {
+                        if let (&View::Shader(resource, _), Some(stamp)) = (view, stamp) {
+                            slots.push(SharedSlot { record, backing: SharedBacking::Texture(resource, stamp) });
+                        } else {
+                            shared_slots = None;
+                        }
+                    }
                     let kind = used
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
@@ -4088,6 +4172,12 @@ impl State {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        if let Some(slots) = &mut shared_slots {
+                                            slots.push(SharedSlot {
+                                                record,
+                                                backing: SharedBacking::Constant(address, size, shadow.buffer.as_raw() as usize, shadow.gpu(address)),
+                                            });
+                                        }
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -4096,6 +4186,7 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        shared_slots = None;
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4105,6 +4196,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        shared_slots = None;
                         host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -4127,6 +4219,13 @@ impl State {
                         }
                     }
                     None => {
+                        if let Some(slots) = &mut shared_slots {
+                            if record.is_none() {
+                                slots.push(SharedSlot { record, backing: SharedBacking::Null });
+                            } else {
+                                shared_slots = None;
+                            }
+                        }
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
@@ -4135,9 +4234,26 @@ impl State {
                 }
             }
             self.snapshot_copies.finish(host);
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let shared = shared_slots.filter(|slots| slots.len() == n as usize && revision == crate::descriptor::view_revision())
+                .map(|slots| {
+                    let shared = std::sync::Arc::new(SharedTable { heap_ptr, heap: host.heap.clone(), first, revision, slots });
+                    let cache_key = (host.heap.as_raw() as usize, key);
+                    shared_tables(cache_key, |tables| {
+                        if tables.len() < 256 {
+                            tables.insert(cache_key, std::sync::Arc::downgrade(&shared));
+                        }
+                    });
+                    shared
+                });
+            if shared.is_none() {
+                self.dynamic.push((heap_ptr, first, n));
+            }
+            self.fresh_tables.insert(key, FreshTable::new(first, shared));
             made.push((slot, first * 32));
             mark_table(&mut sample, TablePhase::Create);
         }
+        self.table_bindings[stage] = bindings;
         made
     }
 
@@ -4913,6 +5029,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    _shared: Option<std::sync::Arc<SharedTable>>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
@@ -4922,10 +5039,84 @@ struct FreshTable {
     ready: Vec<(TableReader, bool)>,
 }
 
+impl FreshTable {
+    fn new(first: u32, shared: Option<std::sync::Arc<SharedTable>>) -> Self {
+        Self { first, _shared: shared, epoch: 0, revision: 0, ready: Vec::new() }
+    }
+}
+
+struct SharedSlot {
+    record: Option<[u32; 3]>,
+    backing: SharedBacking,
+}
+
+enum SharedBacking {
+    Null,
+    Texture(usize, crate::descriptor::host::TextureTemplate),
+    Constant(u64, u32, usize, u64),
+}
+
+struct SharedTable {
+    heap_ptr: usize,
+    heap: ID3D12DescriptorHeap,
+    first: u32,
+    revision: u64,
+    slots: Vec<SharedSlot>,
+}
+
+impl SharedTable {
+    fn matches(&self, table: u64, revision: u64) -> bool {
+        self.revision == revision && self.slots.iter().enumerate().all(|(i, slot)| {
+            crate::descriptor::record_at(table + i as u64 * 32) == slot.record
+                && match slot.backing {
+                    SharedBacking::Null => true,
+                    SharedBacking::Texture(resource, stamp) => stamp.still_shows_resource(resource),
+                    SharedBacking::Constant(address, size, resource, gpu) => {
+                        crate::shadow::find(address, u64::from(size)).is_some_and(|shadow| {
+                            shadow.in_place() && shadow.buffer.as_raw() as usize == resource && shadow.gpu(address) == gpu
+                        })
+                    }
+                }
+        }) && revision == crate::descriptor::view_revision()
+    }
+}
+
+impl Drop for SharedTable {
+    fn drop(&mut self) {
+        crate::descriptor::with_heap(self.heap_ptr, |heap| {
+            if let Some(host) = heap.host() && host.heap.as_raw() == self.heap.as_raw() {
+                host.release_many(&[(self.first, self.slots.len() as u32)]);
+            }
+        });
+    }
+}
+
+type SharedKey = (usize, (u64, u32, u64));
+type SharedTables = std::collections::HashMap<SharedKey, std::sync::Weak<SharedTable>>;
+
+/// A frame limits lookup, while recording and in-flight lists own the
+/// dynamic slots. Publish only after the last descriptor has been written.
+fn shared_tables<T>(key: SharedKey, visit: impl FnOnce(&mut SharedTables) -> T) -> T {
+    static SHARDS: [std::sync::Mutex<Option<(u64, SharedTables)>>; 16] =
+        [const { std::sync::Mutex::new(None) }; 16];
+    let frame = crate::frame::current();
+    let mut shard = SHARDS[(key.1.2 as usize) % SHARDS.len()].lock().unwrap_or_else(|e| e.into_inner());
+    let (old, tables) = shard.get_or_insert_with(Default::default);
+    if *old != frame {
+        tables.clear();
+        *old = frame;
+    }
+    visit(tables)
+}
+
+fn share_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SHARE_TABLES"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TableReader {
-    plan: usize,
-    entries: usize,
+    plan: u64,
     slot: u8,
     stores: bool,
     depth: usize,
@@ -5355,6 +5546,93 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn shared_snapshot_slots_follow_the_last_recording_owner() {
+        use super::{FreshTable, SharedBacking, SharedSlot, SharedTable};
+        let object = crate::descriptor::test_view_heap(4);
+        let heap = crate::descriptor::heap(object);
+        let Some(host) = heap.host() else {
+            crate::object::release(object);
+            return;
+        };
+        let free = host.free_slots();
+        let first = host.dynamic(1).unwrap();
+        let revision = crate::descriptor::view_revision();
+        let shared = std::sync::Arc::new(SharedTable {
+            heap_ptr: object as usize,
+            heap: host.heap.clone(),
+            first,
+            revision,
+            slots: vec![SharedSlot { record: None, backing: SharedBacking::Null }],
+        });
+        let weak = std::sync::Arc::downgrade(&shared);
+        assert!(shared.matches(heap.start, revision));
+        assert!(!shared.matches(heap.start, revision.wrapping_add(1)));
+        let first_list = FreshTable::new(first, Some(shared));
+        let second_list = FreshTable::new(first, weak.upgrade());
+        drop(first_list);
+        assert_eq!(host.free_slots(), free - 1);
+        drop(second_list);
+        assert_eq!(host.free_slots(), free);
+        assert!(weak.upgrade().is_none());
+        crate::object::release(object);
+    }
+
+    #[test]
+    fn two_recordings_bind_the_same_eligible_snapshot() {
+        use super::{ResourceType, RootType, State, TablePlan, UsedResource, share_tables};
+        if !share_tables() {
+            return; // Run with VICTORY_SHARE_TABLES=1 to exercise the opt-in path.
+        }
+        let Some(device) = crate::host::host() else { return };
+        let object = crate::descriptor::test_view_heap(4);
+        let heap = crate::descriptor::heap(object);
+        let host = heap.host().unwrap();
+        let free = host.free_slots();
+        let plan = TablePlan::new(&[UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }], &[]);
+        let bind = |state: &mut State| {
+            state.set_heaps(&[object]);
+            state.set_table(false, 0, heap.start);
+            let list = device.new_list().unwrap();
+            state.tables(&list, &plan, false, None)[0]
+        };
+        let mut first = State::default();
+        let mut second = State::default();
+        assert_eq!(bind(&mut first), bind(&mut second));
+        assert_eq!(host.free_slots(), free - 1);
+        first.tables_done();
+        assert_eq!(host.free_slots(), free - 1);
+        second.tables_done();
+        assert_eq!(host.free_slots(), free);
+        crate::object::release(object);
+    }
+
+    #[test]
+    fn binding_plans_stay_valid_until_their_table_root_changes() {
+        use super::State;
+        let mut state = State::default();
+        state.set_table(false, 3, 0x1000);
+        state.table_bindings[0].plan = 1;
+        state.table_bindings[1].plan = 2;
+        state.set_table(false, 3, 0x1000);
+        state.set_view(false, 2, 0x2000);
+        assert_eq!(state.table_bindings[0].plan, 1);
+        state.set_constants(false, 3, &[1], 0);
+        assert_eq!(state.table_bindings[0].plan, 0);
+        assert_eq!(state.table_bindings[1].plan, 2);
+        state.set_heaps(&[]);
+        assert_eq!(state.table_bindings[1].plan, 0);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

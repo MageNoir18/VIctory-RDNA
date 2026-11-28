@@ -2907,6 +2907,11 @@ impl HostHeap {
         self.release_many(&[(first, n)]);
     }
 
+    #[cfg(test)]
+    pub(crate) fn free_slots(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Gives back a batch of `(first, n)` dynamic slot ranges under one lock.
     pub(crate) fn release_many(&self, ranges: &[(u32, u32)]) {
         if ranges.is_empty() {
@@ -2950,7 +2955,7 @@ impl HostHeap {
         words: [u32; 3],
         index: u32,
         copies: &mut SnapshotCopies,
-        use_view: impl FnOnce(&View, &mut Listed),
+        use_view: impl FnOnce(&View, &mut Listed, Option<TextureTemplate>),
     ) -> Option<()> {
         if self.sampler || words[2] >> super::KIND_SHIFT == super::CONSTANT {
             return None;
@@ -2961,10 +2966,7 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
+            let revision = views.revision;
             let twins = self.twins.get(index as usize).is_some();
             use std::collections::hash_map::Entry;
             let at = 2 * views.made.len() as u32;
@@ -2972,7 +2974,26 @@ impl HostHeap {
             let step = views.step;
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
             let made = match views.made.entry(words) {
-                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Occupied(entry) => {
+                    let made = entry.into_mut();
+                    if made.recording != recording {
+                        if revision != super::view_revision() {
+                            return None;
+                        }
+                        if made.stamp.is_none_or(|stamp| !stamp.still_shows(&made.view)) {
+                            let mut stamp = None;
+                            let kept = make_twinned_stamped(
+                                &made.view, slot(made.at), Some(slot(made.at + 1)), &mut stamp,
+                            )?;
+                            made.kept = kept;
+                            made.stamp = stamp;
+                        }
+                        made.recording = recording;
+                        made.listed.ready = (0, 0, false);
+                        made.listed.tabled = None;
+                    }
+                    made
+                }
                 Entry::Vacant(entry) => {
                     if at >= ListViews::SLOTS {
                         return None;
@@ -2983,14 +3004,15 @@ impl HostHeap {
                         return None;
                     }
                     let twin = twinned(&view);
-                    let kept = make_twinned(&view, slot(at), Some(slot(at + 1)))?;
+                    let mut stamp = None;
+                    let kept = make_twinned_stamped(&view, slot(at), Some(slot(at + 1)), &mut stamp)?;
                     let listed = Listed {
                         kind: crate::draw::view_kind(&view),
                         texture: is_texture_view(&view),
                         ready: (0, 0, false),
                         tabled: None,
                     };
-                    entry.insert(ListView { view, at, twin, kept, listed })
+                    entry.insert(ListView { view, at, twin, kept, listed, recording, stamp })
                 }
             };
             copies.copies.push(SnapshotCopy {
@@ -2999,7 +3021,7 @@ impl HostHeap {
                 twin: (made.twin && twins).then(|| slot(made.at + 1)),
                 kept: made.kept.clone(),
             });
-            use_view(&made.view, &mut made.listed);
+            use_view(&made.view, &mut made.listed, made.stamp);
             Some(())
         })
     }
@@ -4604,6 +4626,15 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_stamped(view, at, twin, &mut None)
+}
+
+fn make_twinned_stamped(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    stamp: &mut Option<TextureTemplate>,
+) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4673,9 +4704,8 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
+                let first = crate::resource::first_shown(resource).unwrap_or(0);
+                if first > 0 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
@@ -4716,6 +4746,9 @@ fn make_twinned(
                         at,
                     )
                 };
+                if copy.tiled.is_none() && first == 0 {
+                    *stamp = Some(TextureTemplate { serial: copy.serial, prefilled });
+                }
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -6553,9 +6586,31 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    recording: u64,
+    stamp: Option<TextureTemplate>,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
+#[derive(Clone, Copy)]
+pub(crate) struct TextureTemplate {
+    serial: u64,
+    prefilled: u32,
+}
+
+impl TextureTemplate {
+    fn still_shows(self, view: &View) -> bool {
+        let View::Shader(resource, _) = *view else { return false };
+        self.still_shows_resource(resource)
+    }
+
+    pub(crate) fn still_shows_resource(self, resource: usize) -> bool {
+        crate::resource::host_copy(resource as crate::object::This).is_some_and(|copy| {
+            copy.serial == self.serial && copy.tiled.is_none()
+                && copy.prefilled.load(std::sync::atomic::Ordering::Relaxed) == self.prefilled
+        })
+    }
+}
+
+/// The descriptor templates a thread made this frame, by the record
 /// they were made from, in a heap the card does not see.
 ///
 /// The title's culling and lighting dispatches each bind a table of their own
@@ -6566,7 +6621,8 @@ struct ListView {
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
 struct ListViews {
-    recording: u64,
+    frame: u64,
+    revision: u64,
     _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6590,13 +6646,37 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, _heap: heap, step, start, made: Default::default() })
+            Some(ListViews {
+                frame: crate::frame::current(),
+                revision: super::view_revision(),
+                _heap: heap,
+                step,
+                start,
+                made: Default::default(),
+            })
         }
     }
 }
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Recycle CPU template slots between snapshots, after pending copies
+/// have consumed their sources. Readiness stays tied to each recording.
+pub(crate) fn begin_listed_snapshot() {
+    LIST_VIEWS.with(|views| {
+        if let Ok(mut views) = views.try_borrow_mut()
+            && let Some(views) = views.as_mut()
+        {
+            let (frame, revision) = (crate::frame::current(), super::view_revision());
+            if views.frame != frame || views.revision != revision || views.made.len() >= (ListViews::SLOTS / 2) as usize {
+                views.made.clear();
+                views.frame = frame;
+                views.revision = revision;
+            }
+        }
+    });
 }
 
 const KEEP_BLOCK: usize = 32;

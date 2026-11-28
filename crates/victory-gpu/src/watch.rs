@@ -779,13 +779,21 @@ fn append_kernel_pages(pages: &mut Vec<(usize, u16)>, found: &[usize]) {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+pub(crate) fn sparse_ask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_SPARSE"))
+}
+
 /// Override the amount of unrequested memory an ask-once run may bridge.
 /// Smaller gaps trade additional kernel calls for fewer pages walked.
 fn once_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
         std::env::var("VICTORY_ASK_GAP_KIB").ok().and_then(|v| v.parse::<usize>().ok())
-            .map_or(AHEAD_GAP, |kib| kib.saturating_mul(1024) / PAGE)
+            .map_or_else(
+                || if sparse_ask() { (64 << 10) / PAGE } else { AHEAD_GAP },
+                |kib| kib.saturating_mul(1024) / PAGE,
+            )
     })
 }
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).

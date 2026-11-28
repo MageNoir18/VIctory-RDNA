@@ -8359,17 +8359,17 @@ struct ListFront {
     /// shaders and whether it writes it: what
     /// [`join_fronts`] takes.
     copies: Vec<(usize, RefreshRanges, bool)>,
-    /// Each refreshed copy and its whole range, including refreshes after
+    /// Each refreshed copy and its ranges, including refreshes after
     /// writes. The write-watch journal needs those too.
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, (usize, usize))>,
+    refreshes: FrontCopies,
     /// The textures to bring up to date, in order.
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
 /// A list's steps as [`front_spans`] takes them, folded per copy
 /// ([`ListFront`]).
-fn list_front(steps: &[Step], textures: bool, ask: bool) -> ListFront {
-    let mut refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, (usize, usize))> = Vec::new();
+fn list_front(steps: &[Step], textures: bool, ask: bool, ask_gap: usize) -> ListFront {
+    let mut refreshes: FrontCopies = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut refreshed: ByCopy<usize> = ByCopy::default();
     let mut last = (0, 0);
@@ -8383,14 +8383,13 @@ fn list_front(steps: &[Step], textures: bool, ask: bool) -> ListFront {
             let to = *from + *len;
             if last.0 != key {
                 let index = *refreshed.entry(key).or_insert_with(|| {
-                    refreshes.push((shadow.clone(), (*from, to)));
+                    refreshes.push((shadow.clone(), RefreshRanges::Empty));
                     refreshes.len() - 1
                 });
                 last = (key, index);
             }
             if ask {
-                let span = &mut refreshes[last.1].1;
-                *span = (span.0.min(*from), span.1.max(to));
+                refreshes[last.1].1.add(*from, to, ask_gap);
             }
             (!in_place).then_some(Touch::Refresh(key, *from, to))
         }
@@ -8423,25 +8422,33 @@ fn scan_fronts(runs: &[&HostList], ask: bool) -> Vec<ListFront> {
         debug_assert!(n < at.1);
         // SAFETY: as above; a list's deferred steps are behind its lock.
         let list = unsafe { &**at.0.add(n) };
-        let front = list_front(&list.deferred().copies, textures, ask);
+        let front = list_front(&list.deferred().copies, textures, ask, ask_range_gap());
         *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
     });
     fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect()
 }
 
+fn ask_range_gap() -> usize {
+    if crate::watch::sparse_ask() { 64 << 10 } else { usize::MAX }
+}
+
 fn ask_ranges(runs: &[&HostList], fronts: Option<&[ListFront]>) -> Vec<(usize, usize)> {
-    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+    ask_ranges_with_gap(runs, fronts, ask_range_gap())
+}
+
+fn ask_ranges_with_gap(runs: &[&HostList], fronts: Option<&[ListFront]>, gap: usize) -> Vec<(usize, usize)> {
+    let mut spans: ByCopy<RefreshRanges> = ByCopy::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, from, to| {
         if shadow.asked_ahead() {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            spans.entry(key).and_modify(|span| {
-                *span = (span.0.min(from), span.1.max(to));
-            }).or_insert((from, to));
+            spans.entry(key).or_default().add(from, to, gap);
         }
     };
     if let Some(fronts) = fronts {
-        for (shadow, (from, to)) in fronts.iter().flat_map(|front| &front.refreshes) {
-            add(shadow, *from, *to);
+        for (shadow, ranges) in fronts.iter().flat_map(|front| &front.refreshes) {
+            for &(from, to) in ranges.spans() {
+                add(shadow, from, to);
+            }
         }
     } else {
         for list in runs {
@@ -8452,7 +8459,12 @@ fn ask_ranges(runs: &[&HostList], fronts: Option<&[ListFront]>) -> Vec<(usize, u
             }
         }
     }
-    spans.into_values().collect()
+    let mut ranges = Vec::new();
+    for mut span in spans.into_values() {
+        span.bound_fragmentation();
+        ranges.extend_from_slice(span.spans());
+    }
+    ranges
 }
 
 /// Touches of one list, per copy in the order of their first touch: the span
@@ -8541,7 +8553,7 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> FrontCopies {
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Step, Touch, ask_ranges, fold_touches, front_spans, join_fronts, join_keys, list_front};
+    use super::{Step, Touch, ask_ranges, ask_ranges_with_gap, fold_touches, front_spans, join_fronts, join_keys, list_front};
 
     #[test]
     fn shared_scan_preserves_the_refreshes_after_a_shader_write_for_the_watch() {
@@ -8552,12 +8564,26 @@ mod front_tests {
             Step::GpuWrite(shadow.clone(), first + 256, 32),
             Step::Refresh(shadow.clone(), first + 64, 512),
         ];
-        let fronts = [list_front(&steps, false, true)];
+        let fronts = [list_front(&steps, false, true, usize::MAX)];
         assert_eq!(ask_ranges(&[], Some(&fronts)), [(first + 64, first + 576)]);
         let spans = join_fronts(&fronts, &[]);
         assert_eq!(spans.len(), 1);
         assert!(std::sync::Arc::ptr_eq(&spans[0].0, &shadow));
         assert_eq!(spans[0].1.spans(), [(first + 128, first + 160)]);
+    }
+
+    #[test]
+    fn sparse_asking_keeps_required_ranges_without_querying_the_hole() {
+        let first = 0x10000;
+        let second = first + (8 << 20);
+        let shadow = crate::shadow::Shadow::unbacked(first as u64, std::ptr::null_mut(), 16 << 20, false);
+        let steps = [
+            Step::Refresh(shadow.clone(), first, 65536),
+            Step::GpuWrite(shadow.clone(), first, 65536),
+            Step::Refresh(shadow, second, 65536),
+        ];
+        let fronts = [list_front(&steps, false, true, 65536)];
+        assert_eq!(ask_ranges_with_gap(&[], Some(&fronts), 65536), [(first, first + 65536), (second, second + 65536)]);
     }
 
     #[test]
