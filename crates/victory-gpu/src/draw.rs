@@ -47,6 +47,9 @@ struct TableGroup {
 struct TableBinding {
     table: u64,
     heap: Option<(&'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>,
+    /// Byte offset of the table in the heap when all its direct entries
+    /// fall in that heap.
+    direct_base: Option<u64>,
     snapshot: bool,
 }
 
@@ -103,18 +106,18 @@ impl TableGroup {
         Some(&self.entries[self.by_descriptor[i].1])
     }
 
-    fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
+    fn binding_span(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> (bool, Option<u64>) {
         let index_at = |dword: u32| {
             table
                 .checked_add(u64::from(dword) * 4)
                 .and_then(|end| heap.index(end))
         };
         match index_at(self.max_dword) {
-            Some(i) => i >= host_count,
-            None => self
-                .entries
-                .iter()
-                .any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count)),
+            Some(i) => (i >= host_count, Some(table - heap.start)),
+            None => (
+                self.entries.iter().any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count)),
+                None,
+            ),
         }
     }
 }
@@ -3803,10 +3806,18 @@ impl State {
     }
 
     fn table_entry(&mut self, list: &HostList, u: &UsedResource, binding: TableBinding) {
-        let Some(handle) = binding.table.checked_add(u64::from(u.table_offset_dwords) * 4) else {
+        let offset = u64::from(u.table_offset_dwords) * 4;
+        let Some(handle) = binding.table.checked_add(offset) else {
             return;
         };
-        let resolved = binding.heap.and_then(|(heap, host)| heap.index(handle).map(|index| (host, index)));
+        let resolved = binding.heap.and_then(|(heap, host)| {
+            if let Some(base) = binding.direct_base {
+                let shift = if heap.samplers() { 4 } else { 5 };
+                Some((host, ((base + offset) >> shift) as u32))
+            } else {
+                heap.index(handle).map(|index| (host, index))
+            }
+        });
         let Some((host, index)) = resolved.or_else(|| {
             let heap = self.heap_of(handle)?;
             Some((heap.host()?, heap.index(handle)?))
@@ -3867,9 +3878,11 @@ impl State {
                 continue;
             };
             let heap = self.heap_of(table).and_then(|heap| Some((heap, heap.host()?)));
-            let snapshot = group.has_cbv
-                || heap.is_some_and(|(heap, host)| group.needs_snapshot(heap, host.count(), table));
-            bindings.push(Some(TableBinding { table, heap, snapshot }));
+            let (snapshot, direct_base) = match heap {
+                Some((heap, host)) if !group.has_cbv => group.binding_span(heap, host.count(), table),
+                _ => (group.has_cbv, None),
+            };
+            bindings.push(Some(TableBinding { table, heap, direct_base, snapshot }));
         }
         for &(g, e) in &plan.direct {
             if let Some(binding) = bindings[g] && !binding.snapshot {
@@ -3879,7 +3892,7 @@ impl State {
         mark_table(&mut sample, TablePhase::Direct);
         let mut made = Few::default();
         for (group, binding) in plan.groups.iter().zip(bindings.iter()) {
-            let Some(TableBinding { table, heap: Some((heap, host)), snapshot: true }) = *binding else {
+            let Some(TableBinding { table, heap: Some((heap, host)), snapshot: true, .. }) = *binding else {
                 continue;
             };
             let slot = group.slot;
@@ -4029,6 +4042,7 @@ impl State {
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 let handle = table + u64::from(k) * 32;
+                let record = crate::descriptor::record_at(handle);
                 let use_view = |view: &View, listed: &mut crate::descriptor::host::Listed| {
                     let kind = used
                         .map(|u| u.kind)
@@ -4061,12 +4075,12 @@ impl State {
                     }
                 };
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(handle)
+                    && let Some(words) = record
                     && host.make_listed(recording, words, index, &mut self.snapshot_copies, use_view).is_some()
                 {
                     continue;
                 }
-                match crate::descriptor::view(handle) {
+                match record.and_then(crate::descriptor::view_record) {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.

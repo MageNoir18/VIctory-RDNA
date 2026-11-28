@@ -60,6 +60,24 @@ impl RefreshRanges {
         }
     }
 
+    /// Drop cached spans overlapping a write. The remaining spans keep
+    /// their original coverage, even when they refer to the same copy.
+    pub(super) fn retain_disjoint(&mut self, from: usize, to: usize) -> bool {
+        let disjoint = |&(a, b): &Span| b <= from || to <= a;
+        match self {
+            Self::Empty => false,
+            Self::One(span) => disjoint(span),
+            Self::Several(spans) => {
+                spans.retain(disjoint);
+                if let [span] = spans.as_slice() {
+                    *self = Self::One(*span);
+                    return true;
+                }
+                !spans.is_empty()
+            }
+        }
+    }
+
     pub(super) fn envelope(&self) -> usize {
         let Some(&(from, _)) = self.spans().first() else { return 0 };
         self.spans().last().unwrap().1 - from

@@ -766,6 +766,15 @@ fn append_kernel_pages(pages: &mut Vec<(usize, u16)>, found: &[usize]) {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Override the amount of unrequested memory an ask-once run may bridge.
+/// Smaller gaps trade additional kernel calls for fewer pages walked.
+fn once_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_ASK_GAP_KIB").ok().and_then(|v| v.parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |kib| kib.saturating_mul(1024) / PAGE)
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -1120,13 +1129,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         }
     });
     let mut runs = Vec::new();
+    let gap = once_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last.saturating_add(gap)
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -1152,6 +1162,11 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         }
     };
     let (asked, written) = if runs.len() > 1 && spread() {
+        // Give the widest kernel walks first pick of workers so they can
+        // overlap the shorter walks. The journal sorts coverage on publish.
+        runs.sort_unstable_by_key(|run| {
+            std::cmp::Reverse(pieces[run.end - 1].1 - pieces[run.start].0)
+        });
         let mut results = spread_each(runs.len(), |r| {
             let (mut asked, mut written) = (Vec::new(), Vec::new());
             ask(runs[r].clone(), &mut asked, &mut written);

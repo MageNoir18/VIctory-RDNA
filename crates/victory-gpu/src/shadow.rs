@@ -4344,6 +4344,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
+            let (mut unchanged, mut sent, mut dirty_runs) = (0, 0, 0);
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
@@ -4355,22 +4356,36 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
-                }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                let offset = at - start;
+                let (bytes, count) = if whole {
+                    held.copy_from_slice(title);
+                    self.changed(offset, offset + n);
+                    self.card_changed(offset, offset + n);
+                    (n, 1)
+                } else {
+                    // Compare and update the CPU staging copy in one pass.
+                    // These bytes are disjoint from other refresh workers.
+                    let runs = word_runs_put(at, title, held);
+                    if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
+                        // At most one title page. Invalidate the snapshots
+                        // covering its changed runs with one lock acquisition.
+                        self.changed(offset + first, offset + last + len);
+                        self.card_changed_runs(runs.iter().map(|&(a, len)| (offset + a, offset + a + len)));
+                    }
+                    (runs.iter().map(|r| r.1).sum(), runs.len())
+                };
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                if count == 0 {
+                    unchanged += n;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                sent += bytes;
+                dirty_runs += count;
                 at += n;
+            }
+            for (counter, total) in SEND.iter().zip([to - from, unchanged, sent, dirty_runs]) {
+                counter.fetch_add(total as u64, Ordering::Relaxed);
             }
         });
         to - from

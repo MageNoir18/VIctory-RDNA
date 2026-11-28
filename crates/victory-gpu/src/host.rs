@@ -7838,7 +7838,7 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
-                    batch.title_written();
+                    batch.title_wrote(dst, len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -7884,7 +7884,7 @@ impl HostList {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        batch.title_written();
+                        batch.title_wrote(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8037,6 +8037,9 @@ static SUBMIT_DETAILS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::a
 // Worker time for unchanged checks, buffer refreshes and texture refreshes,
 // then submitted buffer spans and spans skipped by the unchanged check.
 static FRONT_WORK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+// Selective writes, retained spans, invalidated spans, mapped-view fallbacks.
+#[cfg(feature = "diagnostics")]
+static KEEP_AHEAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 // Bytes in the original envelopes, bytes scheduled, copies split, and bytes copied.
 static FRONT_RANGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -8268,6 +8271,11 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+}
+
+fn keep_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_KEEP_AHEAD"))
 }
 
 /// Keep large untouched gaps out of front refreshes. Smaller gaps are still
@@ -8849,6 +8857,49 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
+        self.textures.clear();
+    }
+
+    /// Keep the refreshes a known CPU write leaves intact. A mapped view
+    /// may show the same physical bytes at other addresses.
+    fn title_wrote(&mut self, dst: usize, len: usize) {
+        self.title_wrote_keeping(dst, len, keep_ahead());
+    }
+
+    fn title_wrote_keeping(&mut self, dst: usize, len: usize, keep: bool) {
+        if !keep || self.ahead.is_empty() {
+            self.title_written();
+            return;
+        }
+        if len != 0 && crate::inplace::shown_bytes(dst, len).is_some() {
+            #[cfg(feature = "diagnostics")]
+            KEEP_AHEAD[3].fetch_add(1, Ordering::Relaxed);
+            self.title_written();
+            return;
+        }
+        self.flush();
+        if len != 0 {
+            let end = dst.saturating_add(len);
+            #[cfg(feature = "diagnostics")]
+            let (mut kept, mut dropped) = (0, 0);
+            self.ahead.retain(|_, ranges| {
+                #[cfg(feature = "diagnostics")]
+                let before = ranges.spans().len();
+                let any = ranges.retain_disjoint(dst, end);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let after = if any { ranges.spans().len() } else { 0 };
+                    kept += after as u64;
+                    dropped += (before - after) as u64;
+                }
+                any
+            });
+            #[cfg(feature = "diagnostics")]
+            for (counter, count) in KEEP_AHEAD.iter().zip([1, kept, dropped]) {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
@@ -9863,6 +9914,14 @@ impl Meter {
                     "submission details per frame: write watch ranges {ranges:.2} ms, plan {watch_plan:.2}, queries {query:.2}, journal {publish:.2} (includes stale re-asks); front shared scan {scan:.2}, plan {plan:.2}, refresh {apply:.2}"
                 );
                 crate::watch::ask_query_line(frames);
+                #[cfg(feature = "diagnostics")]
+                if keep_ahead() {
+                    let [writes, retained, invalidated, aliased] =
+                        KEEP_AHEAD.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "keep ahead per frame: {writes:.1} selective writes, {retained:.1} spans retained, {invalidated:.1} invalidated, {aliased:.1} mapped-view resets"
+                    );
+                }
                 let [checks, buffers, textures, spans, skipped] =
                     FRONT_WORK.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::info!(
@@ -11900,6 +11959,37 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // A fresh submission starts over.
         let mut next = Batch::default();
         assert!(next.texture_due(&a));
+    }
+
+    #[test]
+    fn known_title_writes_keep_disjoint_spans_and_reset_for_mapped_views() {
+        const AT: usize = 0x7ef0_0000_0000;
+        const ALIAS: usize = AT + (64 << 10);
+        const PAGE: usize = 64 << 10;
+        let mut ranges = super::RefreshRanges::One((AT, AT + 100));
+        ranges.add(AT + 200, AT + 300, 0);
+        let mut batch = Batch::default();
+        batch.ahead.insert(1, ranges);
+        batch.last_ahead = (1, AT, AT + 100);
+        let texture = Arc::new(1u32);
+        assert!(batch.texture_due(&texture));
+
+        // An adjacent or empty write leaves both entries alone.
+        batch.title_wrote_keeping(AT + 100, 1, true);
+        batch.title_wrote_keeping(AT + 50, 0, true);
+        assert_eq!(batch.ahead[&1].spans().len(), 2);
+        batch.title_wrote_keeping(AT + 99, 2, true);
+        assert_eq!(batch.ahead[&1].spans(), &[(AT + 200, AT + 300)]);
+        assert_eq!(batch.last_ahead, (0, 0, 0));
+        assert!(batch.texture_due(&texture));
+
+        // The same physical page has two addresses. A non-overlapping VA
+        // still invalidates every cached range.
+        crate::inplace::title_memory_view(AT, PAGE, ALIAS, 0);
+        crate::inplace::title_memory_view(ALIAS, PAGE, ALIAS, 0);
+        batch.title_wrote_keeping(ALIAS + 200, 1, true);
+        crate::inplace::views_gone(AT, 2 * PAGE);
+        assert!(batch.ahead.is_empty());
     }
 
     /// The hashing a submission does for textures in physical-page memory,
