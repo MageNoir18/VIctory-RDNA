@@ -590,6 +590,34 @@ pub(crate) fn indirect_profile_line(frames: f64) {
     }
 }
 
+struct HostConstants {
+    param: u32,
+    len: usize,
+    values: [u32; 64],
+}
+
+impl Default for HostConstants {
+    fn default() -> Self {
+        Self { param: 0, len: 0, values: [0; 64] }
+    }
+}
+
+impl HostConstants {
+    fn changed(&mut self, param: u32, values: &[u32]) -> bool {
+        let Some(saved) = self.values.get_mut(..values.len()) else {
+            self.len = 0;
+            return true;
+        };
+        if self.len != 0 && self.len == values.len() && self.param == param && saved == values {
+            return false;
+        }
+        saved.copy_from_slice(values);
+        self.param = param;
+        self.len = values.len();
+        true
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -645,6 +673,8 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// Root constant blocks last written into each host binding domain.
+    host_constants: [[HostConstants; 4]; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -2043,7 +2073,8 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        let domain = usize::from(compute);
+        if self.host_roots[domain] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2052,7 +2083,10 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[domain] = root;
+            for block in &mut self.host_constants[domain] {
+                block.len = 0;
+            }
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2122,9 +2156,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let fresh = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -2135,12 +2171,16 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let blocks = &mut self.host_constants[domain];
+                let index = param as usize % blocks.len();
+                if blocks[index].changed(param, values) {
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -3311,6 +3351,8 @@ impl State {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
+                let blocks = &mut self.host_constants[1];
+                blocks[param as usize % blocks.len()].len = 0;
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
@@ -5604,6 +5646,16 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn root_constant_cache_distinguishes_parameters_and_invalidation() {
+        let mut block = super::HostConstants::default();
+        assert!(block.changed(0, &[3, 6]));
+        assert!(!block.changed(0, &[3, 6]));
+        assert!(block.changed(4, &[3, 6]));
+        assert!(block.changed(4, &[3, 7]));
+        block.len = 0;
+        assert!(block.changed(4, &[3, 7]));
+    }
     use super::staging_budget_per_frame;
 
     #[test]

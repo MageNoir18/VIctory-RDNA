@@ -68,6 +68,127 @@ const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+// The title's fully committed, shader-accessible high graphics arena.
+// Its resources can share aliases of the backing section with Port 1B.
+#[derive(Clone, Copy)]
+struct GraphicsPool {
+    len: usize,
+    section: usize,
+}
+
+static GRAPHICS_POOLS: Mutex<BTreeMap<usize, GraphicsPool>> = Mutex::new(BTreeMap::new());
+
+fn graphics_sections_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_PORT_HIGH_PRIVATE").is_some_and(|v| v == "1")
+            && std::env::var("VICTORY_PORT_HIGH_BUFFERS").is_ok_and(|v| v.trim() == "1")
+            && std::env::var("VICTORY_PORT_HIGH_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok()) != Some(0)
+            && !on_wine()
+    });
+    *ON
+}
+
+fn is_graphics_pool(base: usize, bytes: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    bytes >= 512 * MIB
+        && bytes.is_multiple_of(PAGE)
+        && kind == MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH
+        && flags == 0x283
+        && protect == 0x2404
+        && (base == 0 || base >= 1 << 32 && base.is_multiple_of(PAGE)
+            && base.checked_add(bytes - 1).is_some_and(|last| last <= address_range(flags).1))
+}
+
+fn map_graphics_pool(base: usize, len: usize, placement: Option<&mut MEM_EXTENDED_PARAMETER>) -> Option<usize> {
+    let bytes = len as u64;
+    // SAFETY: anonymous, read-write section sized to the whole allocation.
+    let section = unsafe {
+        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, (bytes >> 32) as u32, bytes as u32, std::ptr::null())
+    };
+    if section.is_null() {
+        tracing::warn!(base = format_args!("{base:#x}"), len, error = %std::io::Error::last_os_error(), "xmem: graphics section creation failed");
+        return None;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
+    let (base, map_flags) = if let Some(placement) = placement {
+        // SAFETY: preserve the title's XMem address and alignment limits
+        // while reserving the exact address for the section view.
+        let reserved = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, placement, 1)
+        };
+        if reserved.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe { CloseHandle(section) };
+            tracing::warn!(len, %error, "xmem: graphics section reservation failed");
+            return None;
+        }
+        (reserved as usize, MEM_REPLACE_PLACEHOLDER)
+    } else {
+        (base, 0)
+    };
+    // SAFETY: replaces only our exact placeholder or maps in a free range.
+    let view = unsafe {
+        MapViewOfFile3(section, GetCurrentProcess(), base as *const c_void, 0, len, map_flags, PAGE_READWRITE, std::ptr::null_mut(), 0)
+    };
+    if view.Value.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: release only what this call acquired.
+        unsafe {
+            if map_flags == MEM_REPLACE_PLACEHOLDER {
+                VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+            }
+            CloseHandle(section);
+        }
+        tracing::warn!(base = format_args!("{base:#x}"), len, %error, "xmem: graphics section map failed");
+        return None;
+    }
+    GRAPHICS_POOLS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, GraphicsPool { len, section: section as usize });
+    victory_gpu::title_memory_remapped(base, len);
+    victory_gpu::title_memory_section(section as usize, bytes, true);
+    victory_gpu::title_memory_view(base, len, section as usize, 0);
+    tracing::info!(base = format_args!("{base:#x}"), len, "xmem: high graphics pool backed by a committed section");
+    Some(base)
+}
+
+/// Whole-pool release goes through the mapped-view API. The renderer holds
+/// its own view, so unmapping the title's address need not wait for the GPU.
+fn free_graphics_pool(address: usize, size: usize, kind: u32) -> Option<BOOL> {
+    let find = || {
+        let pools = GRAPHICS_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        pools.range(..=address).next_back().filter(|&(&base, pool)| address - base < pool.len)
+            .map(|(&base, &pool)| (base, pool))
+    };
+    find()?;
+    let _changing = victory_gpu::title_memory_remapping();
+    let (base, pool) = find()?;
+    if address != base || size != 0 || kind != MEM_RELEASE {
+        tracing::warn!(address = format_args!("{address:#x}"), size, kind, "xmem: partial free or decommit requested on a section-backed graphics pool");
+        // SAFETY: forward this operation with Windows' native mapped-view
+        // semantics. Its failure must not discard our view bookkeeping.
+        return Some(unsafe { VirtualFree(address as *mut c_void, size, kind) });
+    }
+    victory_gpu::title_memory_unmapping(base, pool.len);
+    // SAFETY: this is exactly the base of the view that we mapped above.
+    let freed = unsafe {
+        UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, 0)
+    };
+    if freed != 0 {
+        GRAPHICS_POOLS.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
+        victory_gpu::title_memory_section_gone(pool.section);
+        // SAFETY: the title no longer maps the section; each renderer view
+        // independently keeps the backing alive.
+        unsafe { CloseHandle(pool.section as HANDLE) };
+    } else {
+        // The title still owns the view. Restore the metadata for a retry.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        victory_gpu::title_memory_remapped(base, pool.len);
+        victory_gpu::title_memory_view(base, pool.len, pool.section, 0);
+        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    }
+    Some(freed)
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -136,6 +257,13 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    }
+    if graphics_sections_on()
+        && is_graphics_pool(base as usize, size, kind, flags, asked)
+        && let Some(at) = map_graphics_pool(base as usize, size, constrained.then_some(&mut parameter))
+    {
+        note_protection(asked, kind, flags, at, size);
+        return at as *mut c_void;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
@@ -1984,6 +2112,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if graphics_sections_on() && let Some(freed) = free_graphics_pool(address as usize, size, kind) {
+        return freed;
+    }
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
@@ -2019,6 +2150,59 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_pool_selection_matches_the_observed_high_arena() {
+        let base = 0xd494_00000;
+        let bytes = 0x8970_0000;
+        let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+        assert!(is_graphics_pool(base, bytes, kind, 0x283, 0x2404));
+        assert!(is_graphics_pool(0, bytes, kind, 0x283, 0x2404));
+        assert!(!is_graphics_pool(base, bytes, kind, 0x183, 0x2404));
+        assert!(!is_graphics_pool(base, bytes, MEM_COMMIT, 0x283, 0x2404));
+        assert!(!is_graphics_pool(base, bytes, kind, 0x283, PAGE_READWRITE));
+        assert!(!is_graphics_pool(base, 64 * MIB, kind, 0x283, 0x2404));
+    }
+
+    #[test]
+    fn a_graphics_pool_can_be_protected_and_released_while_its_alias_lives() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile, VirtualProtect};
+        // SAFETY: the test owns these two views of a small anonymous section.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!p.is_null());
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+            assert_eq!(map_graphics_pool(p as usize, PAGE, None), Some(p as usize));
+            let section = GRAPHICS_POOLS.lock().unwrap()[&(p as usize)].section as HANDLE;
+            let alias = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE);
+            assert!(!alias.Value.is_null());
+            p.cast::<u32>().write(0xa19e);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p, PAGE, PAGE_NOACCESS, &mut old), 0);
+            assert_eq!(alias.Value.cast::<u32>().read(), 0xa19e);
+            assert_eq!(free_graphics_pool(p as usize, 0, MEM_RELEASE), Some(1));
+            assert_eq!(alias.Value.cast::<u32>().read(), 0xa19e);
+            assert_ne!(UnmapViewOfFile(alias), 0);
+        }
+    }
+
+    #[test]
+    fn graphics_pool_can_replace_a_constrained_placeholder() {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 36) as *mut c_void,
+            HighestEndingAddress: ((1usize << 39) - 1) as *mut c_void,
+            Alignment: 2 * MIB,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        let at = map_graphics_pool(0, PAGE, Some(&mut parameter)).expect("constrained section");
+        assert!(at.is_multiple_of(2 * MIB));
+        assert!((1usize << 36..1usize << 39).contains(&at));
+        assert_eq!(query(at as *const c_void).host.State, MEM_COMMIT);
+        assert_eq!(free_graphics_pool(at, 0, MEM_RELEASE), Some(1));
+        assert_eq!(query(at as *const c_void).host.State, windows_sys::Win32::System::Memory::MEM_FREE);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

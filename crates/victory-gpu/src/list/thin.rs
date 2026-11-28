@@ -503,7 +503,7 @@ fn opcode_line(frames: f64) {
     let groups = CATEGORIES.into_iter().zip(categories).map(|(name, time)| summary(name, time)).collect::<Vec<_>>();
     let mut ranked = ops.into_iter().enumerate().filter(|(_, time)| time.calls != 0).collect::<Vec<_>>();
     ranked.sort_unstable_by_key(|&(op, time)| (std::cmp::Reverse(time.ns), op));
-    let hottest = ranked.into_iter().take(5).map(|(op, time)| summary(op_name(op), time)).collect::<Vec<_>>();
+    let hottest = ranked.into_iter().take(10).map(|(op, time)| summary(op_name(op), time)).collect::<Vec<_>>();
     tracing::info!(
         "thin opcode timing (summed worker elapsed): {}; hottest opcodes: {}",
         groups.join(", "),

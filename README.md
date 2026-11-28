@@ -259,6 +259,10 @@ Port 1B allows large buffers above 4 GiB to use their existing title pages when 
 
 Compare `renderer port 1B`, `top copied buffers`, `refresh_front`, GPU time and FPS on the same scene with and without the switch. The GPU accesses admitted pages in system memory over PCIe. Buffers that miss eligibility or exceed the budget use the normal shadow path.
 
+Set `VICTORY_PORT_HIGH_PRIVATE=1` alongside `VICTORY_PORT_HIGH_BUFFERS=1` to try section backing for the fully committed high graphics arena identified in t16. Search for `xmem: high graphics pool backed by a committed section` and for the corresponding buffer placement lines. The experiment supports whole-arena release through the title's `VirtualFree` import. A partial free or decommit logs a warning and uses Windows' mapped-view semantics. Shaders get only the eligible buffer spans within `VICTORY_PORT_HIGH_MB`. The title's section view uses the existing view-memory write tracking for spans that still need copies.
+
+Set `VICTORY_THIN_PROFILE=1` with `VICTORY_THIN=1` to log the ten hottest translated opcodes. Search for `thin opcode timing` for summed worker ms/frame, calls/frame and µs/call. Per-op timing runs only with profiling enabled.
+
 ---
 
 ## 🔍 Visual Quality, Honest Status & Known Limitations
