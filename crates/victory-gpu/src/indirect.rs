@@ -21,7 +21,7 @@
 //! are clamped in batches ([`batch`], `VICTORY_INDIRECT_BATCH`): the rest of
 //! this is for the others.
 //!
-//! When a count buffer is given, threads at or past `min(max, count)` return
+//! When a count buffer is given, inactive records are cleared
 //! immediately without charging the list's budget or reading uninitialized
 //! tail slots. Each list has a budget (2^27 vertex instances or threads,
 //! groups counted as 64 threads, mesh groups as 128): active records past it
@@ -209,6 +209,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         budget.InterlockedAdd(8, all_asked, was);
     }
     if (!active) {
+        // ExecuteIndirect reads the count again. If it grew after the
+        // clamp read it, the additional records must still be no-ops.
+        if (id.x < records) {
+            if (kind <= 1) {
+                dst_args.Store4(dst_at, uint4(0, 0, 0, 0));
+                if (kind == 1) dst_args.Store(dst_at + 16, 0);
+            } else {
+                dst_args.Store3(dst_at, uint3(0, 0, 0));
+            }
+        }
         return;
     }
     bool over = fits[gi] == 0;
@@ -563,10 +573,10 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
-pub(crate) fn open_batch(
+pub(crate) fn open_batch<'a>(
     list: &HostList,
     source: (u64, &ID3D12Resource),
-    recent: &[(u64, ID3D12Resource)],
+    recent: impl IntoIterator<Item = (u64, &'a ID3D12Resource)>,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -581,13 +591,13 @@ pub(crate) fn open_batch(
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     let mut buffers = [source.1; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    let others = recent.into_iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
-            (ids[i + 1], sources[i + 1]) = (*id, at);
+            (ids[i + 1], sources[i + 1]) = (id, at);
             buffers[i + 1] = buffer;
         }
     }
@@ -2196,6 +2206,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const ARGS_OFFSET: usize = 64; // non-zero offset with sentinel prefix
         const COUNT_OFFSET_1: usize = 128;
         const COUNT_OFFSET_2: usize = 192;
+        const GROWN_COUNT_OFFSET: usize = 256;
 
         let src_bytes = ARGS_OFFSET + (STRIDE as usize) * (MAX as usize) + 64;
         let (src_buf, src_ptr, _) = warp.shared_buffer(src_bytes as u64);
@@ -2248,6 +2259,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let mut initial_count = vec![0x5Au8; 512];
         initial_count[COUNT_OFFSET_1..COUNT_OFFSET_1 + 4].copy_from_slice(&3u32.to_le_bytes());
         initial_count[COUNT_OFFSET_2..COUNT_OFFSET_2 + 4].copy_from_slice(&2u32.to_le_bytes());
+        initial_count[GROWN_COUNT_OFFSET..GROWN_COUNT_OFFSET + 4].copy_from_slice(&5u32.to_le_bytes());
 
         // SAFETY: buffers are mapped with exact capacities above.
         unsafe {
@@ -2328,8 +2340,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 MAX,
                 &dst_buf,
                 0,
+                // Model a count that grows after the clamp read it. In
+                // particular, record 2 had real work in the prior call.
                 Some(&count_buf),
-                COUNT_OFFSET_2 as u64,
+                GROWN_COUNT_OFFSET as u64,
             );
         }
 
@@ -2383,7 +2397,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             &clamped_words[12..18],
             &[65_535, 1, 1, 0xDDDD_EEEE, 0xFFFF_0001, 0x0123_4567]
         );
-        // Inactive slot 3 was never copied from `src_args`.
+        // Inactive slot 3 is a no-op and its payload was never copied.
+        assert_eq!(&clamped_words[18..21], &[0, 0, 0]);
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
     }
 
@@ -3328,7 +3343,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
                 let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                    open_batch(&list, (1, &sources[0]), [(1, &sources[0]), (2, &sources[1])]).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {

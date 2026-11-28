@@ -52,7 +52,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
@@ -94,6 +94,9 @@ unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
 static REGIONS: Mutex<Vec<Arc<Region>>> = Mutex::new(Vec::new());
+// Placed resources can outlive the title objects and the region cache.
+// Refuse a second overlapping placement until the old D3D12 resource dies.
+static HIGH_SPANS: Mutex<Vec<(u64, u64, Weak<()>)>> = Mutex::new(Vec::new());
 static RELEASED_REGIONS: Mutex<Vec<Arc<Region>>> = Mutex::new(Vec::new());
 static PENDING_UNMAPS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
@@ -104,10 +107,11 @@ struct ResourceRegion {
     methods: &'static IUnknown_Vtbl,
     references: AtomicU32,
     region: Arc<Region>,
+    _placement: Arc<()>,
 }
 
 impl ResourceRegion {
-    fn attach(resource: &ID3D12Resource, region: &Arc<Region>) -> windows::core::Result<()> {
+    fn attach(resource: &ID3D12Resource, region: &Arc<Region>, placement: Arc<()>) -> windows::core::Result<()> {
         const KEY: GUID = GUID::from_u128(0x3d41c48c_e60b_4d06_860a_c612ed48fcd8);
         static METHODS: IUnknown_Vtbl = IUnknown_Vtbl {
             QueryInterface: ResourceRegion::query,
@@ -118,6 +122,7 @@ impl ResourceRegion {
             methods: &METHODS,
             references: AtomicU32::new(1),
             region: region.clone(),
+            _placement: placement,
         }));
         // SAFETY: a COM object with one reference. The resource takes its
         // own reference on successful attachment.
@@ -196,6 +201,7 @@ static HIGH_BYTES: AtomicU64 = AtomicU64::new(0);
 // Successful buffer placements and new regions refused by the budget.
 static HIGH_PLACED: AtomicU64 = AtomicU64::new(0);
 static HIGH_REFUSED: AtomicU64 = AtomicU64::new(0);
+static HIGH_OVERLAP: AtomicU64 = AtomicU64::new(0);
 static HIGH_FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 // Private, multiple sections, discontinuous section offsets, holes, unknown.
 static SECTION_FAILED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -221,7 +227,7 @@ fn refused_section(at: u64, cover: Cover) -> &'static str {
     reason
 }
 
-fn high_limit() -> Option<u64> {
+pub(crate) fn high_limit() -> Option<u64> {
     static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         (std::env::var("VICTORY_PORT_HIGH_BUFFERS").is_ok_and(|v| v.trim() == "1")).then(|| {
@@ -232,6 +238,36 @@ fn high_limit() -> Option<u64> {
                 .saturating_mul(1 << 20)
         })
     })
+}
+
+fn high_minimum() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_PORT_HIGH_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            .saturating_mul(1024)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferUse {
+    General,
+    Writable,
+    Indirect,
+    TilePool,
+}
+
+static HIGH_FILTERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn excluded(len: u64, usage: BufferUse, min: u64) -> Option<usize> {
+    match usage {
+        BufferUse::Indirect => Some(2),
+        BufferUse::TilePool => Some(3),
+        BufferUse::General | BufferUse::Writable if len < min => Some(0),
+        BufferUse::General | BufferUse::Writable => None,
+    }
 }
 
 /// The lowest start and highest end of every region (both 0: none), for a
@@ -273,12 +309,24 @@ fn wanted(at: u64, len: u64, window: bool, card: bool) -> bool {
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
-pub(crate) fn place_for(start: u64, len: u64, window: bool, card: bool) -> Option<Placed> {
+pub(crate) fn place_for(start: u64, len: u64, window: bool, card: bool, usage: BufferUse) -> Option<Placed> {
     if !wanted(start, len, window, card) {
         return None;
     }
-    let host = crate::host::host()?;
     let limit = if start >= LOW { high_limit() } else { None };
+    if limit.is_some() {
+        let reason = excluded(len, usage, high_minimum())
+            .or_else(|| {
+                let at = start & !(K64 - 1);
+                let end = (start + len).checked_next_multiple_of(K64)?;
+                crate::resource::overlaps_page_pool(at, end - at).then_some(3)
+            });
+        if let Some(reason) = reason {
+            HIGH_FILTERED[reason].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
+    let host = crate::host::host()?;
     match place_in(&host.device, start, len, limit) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
@@ -299,6 +347,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool, card: bool) -> Optio
         Err((at, why)) => {
             let n = if at == 8 {
                 HIGH_REFUSED.fetch_add(1, Ordering::Relaxed) + 1
+            } else if at == 13 {
+                HIGH_OVERLAP.fetch_add(1, Ordering::Relaxed) + 1
             } else {
                 let total = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
                 if limit.is_some() {
@@ -334,6 +384,13 @@ fn place_in(device: &ID3D12Device, start: u64, len: u64, limit: Option<u64>) -> 
         .and_then(|end| end.checked_next_multiple_of(K64))
         .ok_or_else(|| (3, "range overflows during alignment".to_owned()))?;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut spans = limit.map(|_| HIGH_SPANS.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(spans) = &mut spans {
+        spans.retain(|(_, _, lease)| lease.strong_count() != 0);
+        if spans.iter().any(|&(start, stop, _)| start < end && at < stop) {
+            return Err((13, "overlapping high placement is still retained by the host".to_owned()));
+        }
+    }
     let (region, new) = match regions.iter().find(|r| r.start <= at && end <= r.end) {
         Some(region) => (region.clone(), false),
         None => {
@@ -347,8 +404,11 @@ fn place_in(device: &ID3D12Device, start: u64, len: u64, limit: Option<u64>) -> 
         }
     };
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
-    if region.high_view.is_some() {
-        ResourceRegion::attach(&buffer, &region).map_err(|e| (6, format!("could not retain the region on its buffer: {e}")))?;
+    if let Some(spans) = &mut spans {
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        ResourceRegion::attach(&buffer, &region, lease).map_err(|e| (6, format!("could not retain the region on its buffer: {e}")))?;
+        spans.push((at, end, weak));
     }
     if new {
         STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -516,8 +576,14 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(
             live_mib = HIGH_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
             budget_mib = limit >> 20,
+            min_kib = high_minimum() >> 10,
+            below_min = HIGH_FILTERED[0].load(Ordering::Relaxed),
+            gpu_writable = HIGH_FILTERED[1].load(Ordering::Relaxed),
+            indirect = HIGH_FILTERED[2].load(Ordering::Relaxed),
+            tile_pool = HIGH_FILTERED[3].load(Ordering::Relaxed),
             placed = HIGH_PLACED.load(Ordering::Relaxed),
             over_budget = HIGH_REFUSED.load(Ordering::Relaxed),
+            live_overlap = HIGH_OVERLAP.load(Ordering::Relaxed),
             section_refused = HIGH_FAILED[0].load(Ordering::Relaxed),
             section_private = SECTION_FAILED[0].load(Ordering::Relaxed),
             section_multiple = SECTION_FAILED[1].load(Ordering::Relaxed),
@@ -559,6 +625,17 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn high_port_filters_even_large_writable_and_indirect_buffers() {
+        let min = 8 << 20;
+        assert_eq!(excluded(min, BufferUse::General, min), None);
+        assert_eq!(excluded(min - 1, BufferUse::General, min), Some(0));
+        assert_eq!(excluded(min - 1, BufferUse::Writable, min), Some(0));
+        assert_eq!(excluded(min * 10, BufferUse::Writable, min), None);
+        assert_eq!(excluded(min * 10, BufferUse::Indirect, min), Some(2));
+        assert_eq!(excluded(min * 10, BufferUse::TilePool, min), Some(3));
+    }
+
     /// Address classification does not admit windows or spans crossing 4 GiB.
     #[test]
     fn port_eligibility_respects_address_boundary() {
@@ -574,7 +651,7 @@ mod tests {
     /// pages (views of consecutive pages in turn, committed), is opened
     /// through a view of ours: the card reads the bytes the title's views
     /// show, at the buffer's offset, and its writes show in them; a second
-    /// buffer within the opened range is placed in the same region.
+    /// overlapping placement is refused while the first resource is live.
     /// The budget stays charged across unmapping until the last placement dies.
     #[test]
     fn warp_high_section_placement_aliases_title_pages_and_tracks_the_live_budget() {
@@ -650,11 +727,7 @@ mod tests {
                 std::slice::from_raw_parts((start + 3 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a),
                 "the card's write shows in the title's view"
             );
-            // Another buffer within the opened range consumes no budget.
-            let regions = REGIONS.lock().unwrap().len();
-            let second = place_in(&device, base + 6 * K64, 100, limit).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
-            assert_eq!(second.bias, 0);
+            assert!(matches!(place_in(&device, base + 6 * K64, 100, limit), Err((13, _))));
             assert!(matches!(place_in(&device, base, 100, limit), Err((8, _))));
             // The title's views may change under the heap.
             forget(base as usize, 8 * K);
@@ -667,7 +740,8 @@ mod tests {
             }
             assert_eq!(rig.fetch(&placed.buffer, placed.bias + 3 * K64, 256).unwrap(), vec![0x5a; 256]);
             let resource = placed.buffer.clone();
-            drop((placed, second));
+            drop(placed);
+            assert!(matches!(place_in(&device, start, len, limit), Err((13, _))));
             assert_eq!(Some(HIGH_BYTES.load(Ordering::Relaxed)), limit, "a descriptor's resource keeps the mapping alive");
             drop(resource);
             reap_high_views();

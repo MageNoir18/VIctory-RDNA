@@ -369,9 +369,15 @@ static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
-fn in_place_indirect(arguments: u64, kind: u32) {
+fn in_place_indirect(arguments: u64, kind: u32, ordered: bool) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
+    if ordered {
+        IN_PLACE_INDIRECT[1].fetch_add(1, Ordering::Relaxed);
+    }
+    static RANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*RANGES.get_or_init(|| crate::switch::on("VICTORY_PORT_INDIRECT_RANGES")) {
+        return;
+    }
     let slot = match kind {
         2 => 1,
         10 => 2,
@@ -397,7 +403,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
         .collect();
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER); from {} ranges of 1 MiB, the busiest: {}",
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped in order; from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
         alone as f64 / frames,
         by.len(),
@@ -450,20 +456,25 @@ struct Batch {
     wrote: bool,
 }
 
-/// The host copies arguments were read from last: what a batch opens with,
-/// as the executions after the first may read theirs from another one.
-static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// Recent argument copies on this worker are candidates for a batch.
+    static ARGUMENT_COPIES: std::cell::RefCell<
+        [std::sync::Weak<crate::shadow::Shadow>; crate::indirect::batch::SOURCES]
+    > = const { std::cell::RefCell::new([const { std::sync::Weak::new() }; crate::indirect::batch::SOURCES]) };
+}
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
-    *copies = std::iter::once(first)
-        .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
-        .map(std::sync::Arc::downgrade)
-        .collect();
-    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+fn argument_copies(
+    first: &std::sync::Arc<crate::shadow::Shadow>,
+) -> [Option<std::sync::Arc<crate::shadow::Shadow>>; crate::indirect::batch::SOURCES - 1] {
+    ARGUMENT_COPIES.with_borrow_mut(|copies| {
+        let mut live = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id());
+        let recent = std::array::from_fn(|_| live.next());
+        copies[0] = std::sync::Arc::downgrade(first);
+        for (slot, shadow) in copies[1..].iter_mut().zip(&recent) {
+            *slot = shadow.as_ref().map_or_else(std::sync::Weak::new, std::sync::Arc::downgrade);
+        }
+        recent
+    })
 }
 
 const INDIRECT_SAMPLE_EVERY: u32 = 31;
@@ -2328,7 +2339,7 @@ impl State {
                 .map_or(u64::MAX, |mb| mb << 20)
         });
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::shadow::find_writable(a, 1)?;
             // SAFETY: a live buffer.
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
@@ -4625,7 +4636,9 @@ impl State {
             return Some((b.scratch.clone(), at, false));
         }
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let recent = argument_copies(args);
+        let sources = recent.iter().flatten().map(|s| (s.id(), &s.buffer));
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), sources)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -4700,12 +4713,12 @@ impl State {
         }
         let mut sample = IndirectSample::start();
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find_any(arguments, len) else {
+        let Some(args) = crate::shadow::find_indirect(arguments, len) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match crate::shadow::find_any(at, 4) {
+            Some(at) => match crate::shadow::find_indirect(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
@@ -4732,15 +4745,19 @@ impl State {
         // read in place ([`in_place_order`]): clamped alone, right before
         // their execution, after a wait for every earlier shader write.
         let in_place = args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place());
+        // A buffer may first become resident as a shader input and only later
+        // be used for arguments. Keep the same backing for prior bindings,
+        // but clamp immediately before execution even with legacy ordering off.
+        let high_alias = args.high_in_place() || counter.as_ref().is_some_and(|(s, _)| s.high_in_place());
+        let ordered = high_alias || in_place && in_place_order();
         if in_place {
-            in_place_indirect(arguments, kind);
+            in_place_indirect(arguments, kind, ordered);
         }
-        let ordered = in_place && in_place_order();
         // Alone (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`): no batch at all.
         // Else a batch that a shader writing buffers was recorded after is
         // not used: a new one is opened here, after it (what
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
-        let alone = ordered && in_place_alone();
+        let alone = high_alias || ordered && in_place_alone();
         if ordered {
             if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
                 self.batch = None;
@@ -4971,14 +4988,17 @@ mod thread_tests {
 fn host_signature(kind: u32, stride: u32) -> Option<std::borrow::Cow<'static, ID3D12CommandSignature>> {
     use std::borrow::Cow;
     use std::sync::OnceLock;
-    static STANDARD: [OnceLock<ID3D12CommandSignature>; 4] = [const { OnceLock::new() }; 4];
-    let slot = match (kind, stride) {
-        (0, 16) => Some(&STANDARD[0]),
-        (1, 20) => Some(&STANDARD[1]),
-        (2, 12) => Some(&STANDARD[2]),
-        (10, 12) => Some(&STANDARD[3]),
+    // Padded records are common too. Cache those signatures for lock-free
+    // borrowing, just like the tightly packed ones.
+    const STRIDES: usize = 64;
+    static COMMON: [[OnceLock<ID3D12CommandSignature>; STRIDES]; 4] =
+        [const { [const { OnceLock::new() }; STRIDES] }; 4];
+    let slot = match kind {
+        0..=2 => Some(&COMMON[kind as usize]),
+        10 => Some(&COMMON[3]),
         _ => None,
-    };
+    }.filter(|_| stride != 0 && stride.is_multiple_of(4))
+        .and_then(|slots| slots.get((stride / 4 - 1) as usize));
     if let Some(signature) = slot.and_then(OnceLock::get) {
         return Some(Cow::Borrowed(signature));
     }

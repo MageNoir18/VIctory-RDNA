@@ -378,8 +378,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+fn card_for(size: u64, prefer_vram: bool) -> Option<ID3D12Resource> {
+    let there = card_room_for(size, prefer_vram);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -408,12 +408,12 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, prefer_vram: bool) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if (!prefer_vram && size < least) || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -3192,6 +3192,10 @@ impl Shadow {
     }
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
+    pub(crate) fn high_in_place(&self) -> bool {
+        self.start >= 1 << 32 && self.in_place() && crate::port::high_limit().is_some()
+    }
+
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
     }
@@ -5184,6 +5188,7 @@ mod land_tests {
 
 struct Entry {
     end: u64,
+    usage: crate::port::BufferUse,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -5256,13 +5261,14 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 }
 
 /// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+pub(crate) fn register(resource: usize, start: u64, len: u64, usage: crate::port::BufferUse) {
     let mut map = buffers();
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map.insert(
         (start, resource),
         Entry {
             end: start + len,
+            usage,
             shadow: None,
         },
     );
@@ -5341,7 +5347,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, crate::port::BufferUse::General)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -5366,7 +5372,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, crate::port::BufferUse::General)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -5427,7 +5433,17 @@ pub(crate) fn barrier_target(address: u64, len: u64) -> BarrierTarget {
     }
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+/// Use the same lookup cache as shader views. If this is the first use of
+/// a resource, classify it before choosing its backing.
+pub(crate) fn find_indirect(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup(address, len, fine(), crate::port::BufferUse::Indirect)
+}
+
+pub(crate) fn find_writable(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup(address, len, false, crate::port::BufferUse::Writable)
+}
+
+fn lookup(address: u64, len: u64, any: bool, usage: crate::port::BufferUse) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5464,6 +5480,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
+        let asked_len = len;
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -5472,19 +5489,25 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
+        use crate::port::BufferUse;
+        let high = key.0 >= 1 << 32 && crate::port::high_limit().is_some();
+        if entry.usage == BufferUse::General {
+            entry.usage = usage;
+        }
+        // Keep rejected Port 1B ranges on the card when the normal card
+        // allocation budget has room, including small argument buffers.
         let big = cards() && (size >= card_limits().0 || card_all());
-        // Port 1B can admit the large high buffers that normally get a VRAM shadow.
-        if let Some(placed) = crate::port::place_for(key.0, len, false, big) {
+        if let Some(placed) = crate::port::place_for(key.0, len, false, big, entry.usage) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             if quick && let Some(shadow) = &entry.shadow {
-                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                remember(address, asked_len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
             }
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !big && !high && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             if quick && let Some(shadow) = &entry.shadow {
-                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                remember(address, asked_len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
             }
             return entry.shadow.clone();
         }
@@ -5492,7 +5515,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match card_for(size, false) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -5803,7 +5826,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true, false).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true, false, crate::port::BufferUse::General).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

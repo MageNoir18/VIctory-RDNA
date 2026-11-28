@@ -164,9 +164,12 @@ fn free_graphics_pool(address: usize, size: usize, kind: u32) -> Option<BOOL> {
     let (base, pool) = find()?;
     if address != base || size != 0 || kind != MEM_RELEASE {
         tracing::warn!(address = format_args!("{address:#x}"), size, kind, "xmem: partial free or decommit requested on a section-backed graphics pool");
-        // SAFETY: forward this operation with Windows' native mapped-view
-        // semantics. Its failure must not discard our view bookkeeping.
-        return Some(unsafe { VirtualFree(address as *mut c_void, size, kind) });
+        // SEC_COMMIT views do not support partial VirtualFree. Keep the
+        // whole view and its registration intact while GPU aliases exist.
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, SetLastError};
+        // SAFETY: sets the calling thread's error for the failed free.
+        unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+        return Some(0);
     }
     victory_gpu::title_memory_unmapping(base, pool.len);
     // SAFETY: this is exactly the base of the view that we mapped above.
@@ -2166,7 +2169,7 @@ mod tests {
 
     #[test]
     fn a_graphics_pool_can_be_protected_and_released_while_its_alias_lives() {
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile, VirtualProtect};
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEM_DECOMMIT, MapViewOfFile, UnmapViewOfFile, VirtualProtect};
         // SAFETY: the test owns these two views of a small anonymous section.
         unsafe {
             let p = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS);
@@ -2177,6 +2180,9 @@ mod tests {
             let alias = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE);
             assert!(!alias.Value.is_null());
             p.cast::<u32>().write(0xa19e);
+            assert_eq!(free_graphics_pool(p as usize, PAGE / 2, MEM_DECOMMIT), Some(0));
+            assert_eq!(p.cast::<u32>().read(), 0xa19e);
+            assert_eq!(alias.Value.cast::<u32>().read(), 0xa19e);
             let mut old = 0;
             assert_ne!(VirtualProtect(p, PAGE, PAGE_NOACCESS, &mut old), 0);
             assert_eq!(alias.Value.cast::<u32>().read(), 0xa19e);

@@ -2861,7 +2861,19 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        use crate::port::BufferUse;
+        // A placed buffer can share the title heap with tiled mappings.
+        let usage = if matches!(&resource.backing, Backing::Placed { .. }) {
+            BufferUse::TilePool
+        } else if desc.flags & 0x7 != 0 || state & 0x400 != 0 {
+            // Render/depth/UAV flags or initial COPY_DEST.
+            BufferUse::Writable
+        } else if state & 0x200 != 0 {
+            BufferUse::Indirect
+        } else {
+            BufferUse::General
+        };
+        crate::shadow::register(at, resource.data() as u64, desc.width, usage);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2997,6 +3009,14 @@ static PAGE_POOLS: std::sync::Mutex<Vec<Option<(u64, u32)>>> = std::sync::Mutex:
 
 fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+pub(crate) fn overlaps_page_pool(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    page_pools().iter().flatten().any(|&(at, pages)| {
+        at < end && start < at.saturating_add(u64::from(pages) * KIB_64)
+    })
 }
 
 /// Device method 0x250: `(address, page count, handle out)`.
