@@ -126,13 +126,17 @@ pub(crate) enum C {
     NothingBackUs,
     /// Waits for every earlier shader write recorded into host lists: for
     /// the title's barrier groups, for its barriers on buffers, and the
-    /// indirect commands bounded (each a dispatch of ours between two such
-    /// waits).
+    /// indirect work recorded by the clamp.
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    ClampGlobal,
+    ClampScoped,
+    CoalescedGroups,
+    StatePreludes,
+    CopyPreludes,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = C::CopyPreludes as usize + 1;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -313,7 +317,7 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
 /// Whether an experiment on barriers is on (`VICTORY_BARRIER_TEST`): bit 0
 /// for `groups` (the title's barrier groups record no wait for earlier
 /// shader writes), bit 1 for `indirect` (the pass that bounds an indirect
-/// command runs without its two such waits; its state changes stay), both
+/// command runs without its input wait; its state changes stay), both
 /// bits for `both`. For timing only: without the waits a shader may read
 /// what another has not finished writing.
 pub(crate) fn barrier_test() -> u8 {
@@ -1500,13 +1504,19 @@ pub(crate) fn log(frames: f64) {
         );
     }
     tracing::info!(
-        "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
-         for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+        "  barriers per frame: {:.0} global title group waits, {:.0} coalesced groups, {:.0} global buffer waits; \
+         {:.0} clamps with {:.0} global and {:.0} scoped input waits; barrier experiment {}",
         c[C::WaitsForGroups as usize],
+        c[C::CoalescedGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::ClampGlobal as usize],
+        c[C::ClampScoped as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  preludes per frame: {:.0} with resource transitions only, {:.0} with texture or twin copies",
+        c[C::StatePreludes as usize], c[C::CopyPreludes as usize],
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

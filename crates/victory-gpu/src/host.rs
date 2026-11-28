@@ -7105,6 +7105,8 @@ impl HostList {
             if let Err(e) = recorded {
                 fail(format_args!("a host state prelude did not record ({e})"));
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::StatePreludes, 1);
             return list.cast().ok();
         }
         // A copy runs with its textures in the copy states: each moves
@@ -7186,6 +7188,9 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        // Keep aliasing barriers before the destination transitions while
+        // sending the whole setup to D3D12 in one call.
+        aliasing.extend(to_copy);
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()))
@@ -7200,9 +7205,6 @@ impl HostList {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
@@ -7219,6 +7221,8 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::CopyPreludes, 1);
         list.cast().ok()
     }
 
@@ -7535,9 +7539,9 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
+    /// The list's indirect-work budget buffer, zeroed at each
     /// submission of the list from the first use after a reset on.
-    pub(crate) fn budget(&self) -> Option<u64> {
+    pub(crate) fn budget(&self) -> Option<&ID3D12Resource> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -7574,8 +7578,7 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(card.unwrap_or(buffer))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if

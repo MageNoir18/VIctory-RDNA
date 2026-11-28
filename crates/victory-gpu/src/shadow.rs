@@ -5262,6 +5262,58 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// Resolution result for a title buffer range when emitting a scoped UAV barrier.
+pub(crate) enum BarrierTarget {
+    /// No host shadow copy is currently mapped for this range.
+    Unresolved,
+    /// Exactly one host shadow copy covers/overlaps this range.
+    One(Arc<Shadow>),
+    /// Multiple distinct host shadow copies overlap this range (aliased/windowed).
+    Multiple,
+}
+
+/// Resolves a title buffer range `[address, address + len)` to its host shadow
+/// copy for a targeted UAV barrier. Returns `Multiple` if more than one host
+/// shadow overlaps the range, or `Unresolved` if none is currently mapped.
+pub(crate) fn barrier_target(address: u64, len: u64) -> BarrierTarget {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return BarrierTarget::Multiple;
+    };
+    let map = buffers_read();
+    let mut found: Option<Arc<Shadow>> = None;
+    let mut record = |shadow: &Arc<Shadow>| -> bool {
+        if let Some(prev) = &found {
+            if !Arc::ptr_eq(prev, shadow) {
+                return false;
+            }
+        } else {
+            found = Some(shadow.clone());
+        }
+        true
+    };
+    // Entries starting at or before `address` that extend past `address`.
+    for (_, entry) in map.range(..=(address, usize::MAX)).rev().take(64) {
+        if entry.end > address
+            && let Some(shadow) = &entry.shadow
+            && !record(shadow)
+        {
+            return BarrierTarget::Multiple;
+        }
+    }
+    // Entries starting strictly after `address` and before `end`.
+    for (_, entry) in map.range((address, usize::MAX)..(end, 0)) {
+        if let Some(shadow) = &entry.shadow
+            && !record(shadow)
+        {
+            return BarrierTarget::Multiple;
+        }
+    }
+    match found {
+        Some(shadow) => BarrierTarget::One(shadow),
+        None => BarrierTarget::Unresolved,
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {

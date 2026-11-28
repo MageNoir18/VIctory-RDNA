@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, ClampBudget, wait_for_inputs};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -261,6 +261,7 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -268,6 +269,18 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+) {
+    record_resolved(c, l, (dst, before), budget.into(), sources, jobs, None);
+}
+
+pub(super) fn record_resolved(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: ClampBudget<'_>,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    buffers: Option<[&ID3D12Resource; SOURCES]>,
 ) {
     let after = transition(
         dst,
@@ -277,10 +290,8 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        wait_for_inputs(l, budget, buffers.into_iter().flatten());
+        l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -288,7 +299,7 @@ pub(super) fn record(
         }
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget.gpu);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.

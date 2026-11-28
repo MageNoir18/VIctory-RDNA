@@ -36,6 +36,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 use windows::core::s;
 
 use crate::host::{HostList, host, transition};
@@ -432,7 +433,7 @@ fn clamp_into(
     list: &HostList,
     c: &Clamp,
     dst: &ID3D12Resource,
-    budget: u64,
+    budget: &ID3D12Resource,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
@@ -452,16 +453,18 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_as(
+fn record_clamp_as<'a>(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
+    budget: impl Into<ClampBudget<'a>>,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    let budget = budget.into();
+    let budget_gpu = budget.gpu;
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -471,7 +474,7 @@ fn record_clamp_as(
     };
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget_gpu.is_multiple_of(4) {
         return false;
     }
     let (src_gpu, args_offset) = match src_offset
@@ -512,30 +515,13 @@ fn record_clamp_as(
     // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Moving
     // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
     // earlier execution's reads of the scratch buffer; nothing else writes it.
-    // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
-    // waits for every earlier shader write out (the state changes stay).
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    #[cfg(feature = "diagnostics")]
-    let waits = crate::copystat::barrier_test() & 2 == 0;
-    #[cfg(not(feature = "diagnostics"))]
-    let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
-    let skip = usize::from(!waits);
     unsafe {
-        // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if records > 0 {
+            wait_for_inputs(l, budget, [Some(src), count.map(|(buffer, _)| buffer)].into_iter().flatten());
+        }
+        l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -543,10 +529,12 @@ fn record_clamp_as(
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.SetComputeRootUnorderedAccessView(4, budget);
+            l.SetComputeRootUnorderedAccessView(4, budget_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        // The state transition makes the clamp's scratch writes visible to
+        // ExecuteIndirect. The budget is ordered before the next clamp.
+        l.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
     }
     true
 }
@@ -590,6 +578,7 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut buffers = [source.1; batch::SOURCES];
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -598,11 +587,12 @@ pub(crate) fn open_batch(
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
+            buffers[i + 1] = buffer;
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    batch::record_resolved(c, &list.list, (&dst, before), budget.into(), sources, jobs, Some(buffers));
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -616,15 +606,114 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    uav_barrier_on(None)
+}
+
+fn uav_barrier_on(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
+                // SAFETY: a borrowed resource pointer, consumed by ResourceBarrier.
+                pResource: resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe { std::mem::transmute_copy(r) }),
             }),
         },
     }
+}
+
+#[derive(Clone, Copy)]
+struct ClampBudget<'a> {
+    buffer: Option<&'a ID3D12Resource>,
+    gpu: u64,
+}
+
+impl<'a> From<&'a ID3D12Resource> for ClampBudget<'a> {
+    fn from(buffer: &'a ID3D12Resource) -> Self {
+        // SAFETY: a live buffer.
+        Self { buffer: Some(buffer), gpu: unsafe { buffer.GetGPUVirtualAddress() } }
+    }
+}
+
+#[cfg(test)]
+impl From<u64> for ClampBudget<'_> {
+    fn from(gpu: u64) -> Self {
+        Self { buffer: None, gpu }
+    }
+}
+
+/// The clamp needs earlier shader writes to its argument, count and
+/// budget buffers. Keep the legacy wait when the enhanced API is unavailable.
+unsafe fn wait_for_inputs<'a>(
+    list: &ID3D12GraphicsCommandList,
+    budget: ClampBudget<'a>,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+) {
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::barrier_test() & 2 != 0 {
+        return;
+    }
+    static SCOPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let scoped = *SCOPED.get_or_init(|| {
+        let Some(host) = host().filter(|_| crate::switch::on("VICTORY_SCOPED_CLAMPS")) else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of the supplied size.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            ).is_ok() && options.EnhancedBarriersSupported.as_bool()
+        }
+    });
+    if scoped && let Some(budget) = budget.buffer
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        // The device-local budget is explicitly transitioned by legacy
+        // barriers at the head and tail of the list. Keep it in that model.
+        // SAFETY: an open list and a live UAV budget buffer.
+        unsafe { list.ResourceBarrier(&[uav_barrier_on(Some(budget))]) };
+        let mut barriers = [const { D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            pResource: std::mem::ManuallyDrop::new(None),
+            Offset: 0,
+            Size: u64::MAX,
+        } }; batch::SOURCES];
+        let mut count = 0;
+        for buffer in sources {
+            // SAFETY: live buffers. An upload-only source has no UAV writes.
+            if buffer == budget
+                || unsafe { buffer.GetDesc().Flags.0 } & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+                || barriers[..count].iter().any(|b| b.pResource.as_ref() == Some(buffer))
+            {
+                continue;
+            }
+            let barrier = &mut barriers[count];
+            // SAFETY: borrow the resource through the Barrier call.
+            barrier.pResource = unsafe { std::mem::transmute_copy(buffer) };
+            count += 1;
+        }
+        if count > 0 {
+            // SAFETY: an open list and live buffers for every barrier.
+            unsafe {
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: count as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr() },
+                }]);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ClampScoped, 1);
+        return;
+    }
+    // SAFETY: an open list.
+    unsafe { list.ResourceBarrier(&[uav_barrier()]) };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::ClampGlobal, 1);
 }
 
 #[cfg(test)]
@@ -3260,6 +3349,51 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every execution runs what it asked for");
         }
+    }
+
+    #[test]
+    fn host_clamp_reads_arguments_and_count_written_by_an_earlier_dispatch() {
+        const PRODUCER: &str = r#"
+#define RS "UAV(u0), UAV(u1)"
+RWByteAddressBuffer args : register(u0);
+RWByteAddressBuffer count : register(u1);
+[RootSignature(RS)] [numthreads(1,1,1)]
+void main() {
+    args.Store3(0, uint3(17, 1, 1));
+    count.Store(0, 1);
+}
+"#;
+        let Some(host) = super::host() else { return };
+        let _ = host.log_messages();
+        let list = host.new_list().unwrap();
+        let producer = compile_cs(&host.device, PRODUCER).unwrap();
+        let worker = compile_cs(&host.device, WORKER_CS).unwrap();
+        let signature = one_argument(&host.device, 2, 12);
+        let (args, _) = host.shared_buffer(256).unwrap();
+        let (count, _) = host.shared_buffer(256).unwrap();
+        let (hits, mapped) = host.shared_buffer(256).unwrap();
+        // SAFETY: live buffers, an open list and both pipelines' root signatures.
+        unsafe {
+            mapped.cast::<u32>().write(0);
+            list.list.SetComputeRootSignature(&producer.root);
+            list.list.SetPipelineState(&producer.pso);
+            list.list.SetComputeRootUnorderedAccessView(0, args.GetGPUVirtualAddress());
+            list.list.SetComputeRootUnorderedAccessView(1, count.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+        }
+        let clamped = bound(&list, (&args, 0), Some((&count, 0)), (2, 12, 1)).unwrap();
+        // SAFETY: as above; the clamp transitioned its output to INDIRECT_ARGUMENT.
+        unsafe {
+            list.list.SetComputeRootSignature(&worker.root);
+            list.list.SetPipelineState(&worker.pso);
+            list.list.SetComputeRootUnorderedAccessView(0, hits.GetGPUVirtualAddress());
+            list.list.ExecuteIndirect(&signature, 1, &clamped, 0, None, 0);
+        }
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        // SAFETY: after the list and its writes have completed.
+        assert_eq!(unsafe { mapped.cast::<u32>().read_volatile() }, 17);
     }
 
     /// What clamps of a frame cost on the card one by one and in batches
