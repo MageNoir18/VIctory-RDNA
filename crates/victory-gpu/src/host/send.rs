@@ -19,6 +19,8 @@
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
 
+use std::sync::atomic::AtomicU64;
+
 use super::*;
 use crate::shadow::Shadow;
 
@@ -111,6 +113,58 @@ pub(super) struct Memory {
     data: usize,
     size: u64,
     on_card: bool,
+    rebar_charge: u64,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.rebar_charge != 0 {
+            REBAR_BYTES.fetch_sub(self.rebar_charge, Ordering::Relaxed);
+        }
+    }
+}
+
+static REBAR_BYTES: AtomicU64 = AtomicU64::new(0);
+static REBAR_SENDS: AtomicU64 = AtomicU64::new(0);
+static REBAR_SENT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn rebar_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REBAR_UPLOAD"))
+}
+
+const REBAR_MOST: u64 = 256 << 20;
+
+fn rebar_memory(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !host.mapped_card_memory() {
+        return None;
+    }
+    // Leave headroom in the local segment so staging does not evict the
+    // permanent buffers and textures it is meant to feed.
+    let [budget, used, ..] = host.video_memory()?;
+    if used.saturating_add(size) > budget / 10 * 8 {
+        return None;
+    }
+    REBAR_BYTES.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+        used.checked_add(size).filter(|&total| total <= REBAR_MOST)
+    }).ok()?;
+    let made = host.mapped_card_buffer(size, false);
+    if made.is_none() {
+        REBAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+pub(super) fn log_rebar() {
+    if !rebar_upload() {
+        return;
+    }
+    tracing::info!(
+        live_mib = REBAR_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+        sends = REBAR_SENDS.swap(0, Ordering::Relaxed),
+        bytes = REBAR_SENT_BYTES.swap(0, Ordering::Relaxed),
+        "ReBAR VRAM staging for dirty shadow ranges"
+    );
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -121,7 +175,7 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() || rebar_upload() { REBAR_MOST } else { 768 << 20 }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -139,7 +193,9 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size)
+            .min_by_key(|(_, m)| (rebar_upload() && !m.on_card, m.size))
+            .map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
@@ -147,7 +203,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let rebar = rebar_upload();
+    let mapped = if rebar {
+        rebar_memory(host, size)
+    } else if on_card() {
+        host.mapped_card_buffer(size, false)
+    } else {
+        None
+    };
     let on_card = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -159,6 +222,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         on_card,
+        rebar_charge: if rebar && on_card { size } else { 0 },
     })
 }
 
@@ -225,6 +289,10 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
+    if memory.rebar_charge != 0 {
+        REBAR_SENDS.fetch_add(1, Ordering::Relaxed);
+        REBAR_SENT_BYTES.fetch_add(at, Ordering::Relaxed);
+    }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {

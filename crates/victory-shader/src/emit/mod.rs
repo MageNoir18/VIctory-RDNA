@@ -984,6 +984,52 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     Ok(out)
 }
 
+/// Disassemble a dumped shader with the installed DXC, if available.
+#[cfg(windows)]
+pub fn disassemble_dxil(path: &std::path::Path) -> std::io::Result<String> {
+    use std::os::windows::process::CommandExt;
+    let dxc = std::env::var_os("VICTORY_PC_DXC").map(std::path::PathBuf::from)
+        .or_else(|| validator::Validator::default_path().map(|p| p.with_file_name("dxc.exe")))
+        .unwrap_or_else(|| std::path::PathBuf::from("dxc.exe"));
+    let out = std::process::Command::new(dxc).arg("-dumpbin").arg(path)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Counts in DXIL text. These describe compiler input rather than native
+/// ISA instruction counts, register allocation, or measured occupancy.
+pub fn dxil_stats(text: &str) -> String {
+    let mut operations = std::collections::BTreeMap::new();
+    let mut alloca = 0;
+    let mut phi = 0;
+    let mut selects = 0;
+    let mut int64 = 0;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with(';') || line.starts_with("declare ") || line.starts_with('@') {
+            continue;
+        }
+        let rhs = line.split_once(" = ").map_or(line, |(_, body)| body);
+        alloca += usize::from(rhs.starts_with("alloca "));
+        phi += usize::from(rhs.starts_with("phi "));
+        selects += usize::from(rhs.starts_with("select "));
+        int64 += usize::from(rhs.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == "i64"));
+        if rhs.contains("call ") && let Some((_, op)) = rhs.split_once("@dx.op.") {
+            let name = op.split(['.', '(']).next().unwrap_or_default();
+            *operations.entry(name).or_insert(0u32) += 1;
+        }
+    }
+    let mut stats = format!("alloca {alloca}\nphi {phi}\nselect {selects}\ni64 lines {int64}\n");
+    for (op, count) in operations {
+        use std::fmt::Write;
+        let _ = writeln!(stats, "{op} {count}");
+    }
+    stats
+}
+
 #[cfg(test)]
 mod tests {
     use super::bitcode::Attr;

@@ -1375,6 +1375,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Stable through recording and changed on every reset.
+    recording_id: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4350,6 +4352,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                recording_id: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6725,6 +6728,7 @@ impl HostList {
 
     pub(crate) fn reset_recycled(&self, release: Option<&mut release::Batch>) {
         self.changed_something();
+        self.recording_id.store(self.epoch(), Ordering::Relaxed);
         if let Some(profile) = &self.shader_profile {
             profile.lock().unwrap_or_else(|e| e.into_inner()).reset();
         }
@@ -6793,6 +6797,10 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn recording_id(&self) -> u64 {
+        self.recording_id.load(Ordering::Relaxed)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -9934,6 +9942,7 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
+            send::log_rebar();
             crate::draw::indirect_profile_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
@@ -10874,7 +10883,7 @@ impl Host {
                     &heap,
                     not_resident(),
                     &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
+                    if written { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_GENERIC_READ },
                     None,
                     &mut buffer,
                 )
@@ -10882,7 +10891,8 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
+                    let no_reads = D3D12_RANGE { Begin: 0, End: 0 };
+                    b.Map(0, (!written).then_some(&no_reads as *const _), Some(&mut data))
                 })
         };
         match made {

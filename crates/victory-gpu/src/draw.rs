@@ -672,6 +672,7 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    indirect_recording: u64,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4586,7 +4587,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if p.is_none_or(|p| p.stores_buffers) {
             self.batch = None;
         }
         if let Some(p) = p
@@ -4619,12 +4620,7 @@ impl State {
         arguments: u64,
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, bool)> {
-        const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
-        // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
-            self.batch = None;
-        }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
             self.synced();
@@ -4764,6 +4760,12 @@ impl State {
             }
             self.window = None;
         }
+        let recording = list.recording_id();
+        if self.indirect_recording != recording {
+            self.indirect_recording = recording;
+            self.batch = None;
+            self.window = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4775,7 +4777,6 @@ impl State {
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
-        const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = batch.is_none()
             && windows()
@@ -4783,10 +4784,8 @@ impl State {
             && kind != DISPATCH
             && max == 1
             && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
-        // Another host list (a new one after a cut, or this one after its
-        // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
+            && !p.stores_buffers;
+        if !windowed {
             self.window = None;
         }
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
@@ -4927,7 +4926,10 @@ impl State {
             crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
         }
         if kind == DISPATCH {
-            self.buffers_written();
+            // A known read-only dispatch cannot change a later record.
+            if p.stores_buffers {
+                self.buffers_written();
+            }
         } else {
             self.drew(list, Some(p));
         }

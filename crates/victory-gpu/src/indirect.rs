@@ -3439,7 +3439,7 @@ void main() {
             let mut best = f64::MAX;
             for _ in 0..6 {
                 let mut state = D3D12_RESOURCE_STATE_COMMON;
-                let mut table = batch::Table::default();
+                let mut table = None;
                 for i in 0..EXECUTIONS {
                     if run == 0 {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
@@ -3447,10 +3447,12 @@ void main() {
                         let k = u64::from(i / run) * batch::TABLE;
                         batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
                         // SAFETY: the mapped table; the list has not run.
-                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
+                        table = Some(unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) });
                     }
                     state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-                    let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };
+                    let at = table.as_mut().map_or(0, |table| {
+                        table.place(1, u64::from(i % 2048) * 32, 2).unwrap()
+                    });
                     // SAFETY: an open list; live buffers.
                     unsafe {
                         if run == 0 || i % run == 0 {

@@ -147,7 +147,47 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+fn selected_dump(hash: &str) -> bool {
+    static HASHES: OnceLock<Vec<u64>> = OnceLock::new();
+    let requested = HASHES.get_or_init(|| {
+        std::env::var("VICTORY_DUMP_SHADERS").unwrap_or_default()
+            .split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()
+    });
+    !requested.is_empty() && u64::from_str_radix(hash, 16).is_ok_and(|hash| requested.contains(&hash))
+}
+
+#[cfg(windows)]
 impl Shader {
+    fn dump(&self, translated: Option<&Translated>) -> std::io::Result<()> {
+        let selected = selected_dump(&self.hash);
+        let dir = match std::env::var_os("VICTORY_SHADER_SAVE") {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None if selected => std::path::PathBuf::from("shader-dumps"),
+            None => return Ok(()),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let stem = format!("{}.{}", self.hash, self.stage);
+        std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container)?;
+        if let Some(t) = translated {
+            let path = dir.join(format!("{stem}.dxil"));
+            std::fs::write(&path, &t.host.dxil)?;
+            if selected {
+                match victory_shader::emit::disassemble_dxil(&path) {
+                    Ok(text) => {
+                        let stats = victory_shader::emit::dxil_stats(&text);
+                        std::fs::write(dir.join(format!("{stem}.ll")), text)?;
+                        std::fs::write(dir.join(format!("{stem}.stats.txt")), stats)?;
+                    }
+                    Err(e) => tracing::warn!(path = %path.display(), error = %e, "shader DXIL saved without disassembly"),
+                }
+            }
+        }
+        if selected {
+            tracing::info!(hash = %self.hash, stage = self.stage, dir = %dir.display(), "selected shader dumped");
+        }
+        Ok(())
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -159,14 +199,8 @@ impl Shader {
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
+                if let Err(e) = self.dump(done.as_ref().ok()) {
+                    tracing::warn!(hash = %self.hash, error = %e, "shader dump could not be written");
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

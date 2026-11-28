@@ -47,7 +47,21 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
-uint load(uint source, uint at) {
+uint4 load_record(uint source, uint at, uint words) {
+    // A tightly packed mesh/dispatch record can end at the buffer boundary.
+    // Load exactly three words for it.
+    [branch] if (words == 3) {
+        if (source == 0) return uint4(src0.Load3(at), 0);
+        if (source == 1) return uint4(src1.Load3(at), 0);
+        if (source == 2) return uint4(src2.Load3(at), 0);
+        return uint4(src3.Load3(at), 0);
+    }
+    if (source == 0) return src0.Load4(at);
+    if (source == 1) return src1.Load4(at);
+    if (source == 2) return src2.Load4(at);
+    return src3.Load4(at);
+}
+uint load_fifth(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
     if (source == 2) return src2.Load(at);
@@ -55,11 +69,16 @@ uint load(uint source, uint at) {
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
+    uint first = gid.x * 64u;
+    // Uniform within the group, so all lanes that reach a group barrier
+    // still participate. Most batches use only the first group.
+    if (first >= count) return;
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
-    uint record[5] = {0, 0, 0, 0, 0};
+    uint4 record = uint4(0, 0, 0, 0);
+    uint fifth = 0;
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
@@ -73,9 +92,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
-        }
+        record = load_record(job.x & 3, job.y, words);
+        if (words == 5) fifth = load_fifth(job.x & 3, job.y + 16);
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
                 record[0] = 0;
@@ -113,8 +131,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
+    uint n = min(64u, count - first);
     if (gi == 0 && n > 0) {
         uint before;
         budget.InterlockedOr(0, 0, before);
@@ -173,8 +190,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
+    if (words == 3) {
+        dst_args.Store3(job.z, record.xyz);
+    } else {
+        dst_args.Store4(job.z, record);
+        if (words == 5) dst_args.Store(job.z + 16, fifth);
     }
 }
 "#;
@@ -191,7 +211,6 @@ pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
 
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
 /// keeps which record is where.
-#[derive(Default)]
 pub(crate) struct Table {
     /// The table in upload memory ([`TABLE`] bytes).
     at: usize,
@@ -201,9 +220,12 @@ pub(crate) struct Table {
     /// 0: none).
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    times: [u8; JOBS as usize],
+    count: u32,
+    /// Packed source, kind and offset for the jobs, indexed by a fixed
+    /// open-addressed table. Zero is an empty slot; other values are job + 1.
+    keys: [u64; JOBS as usize],
+    slots: [u16; JOBS as usize * 2],
 }
 
 impl Table {
@@ -216,7 +238,12 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        Table {
+            at: at as usize, base, sources, count: 0,
+            times: [0; JOBS as usize],
+            keys: [0; JOBS as usize],
+            slots: [0; JOBS as usize * 2],
+        }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -227,23 +254,33 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (u64::from(offset) << 4) | u64::from(kind) | (u64::from(source) << 36);
+        let mask = self.slots.len() - 1;
+        let shift = u64::BITS - self.slots.len().ilog2();
+        let mut slot = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize;
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
-            // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+        while let Some(i) = u32::from(self.slots[slot]).checked_sub(1) {
+            let index = i as usize;
+            if self.keys[index] == key {
+                if u32::from(self.times[index]) == TIMES {
+                    break;
+                }
+                self.times[index] += 1;
+                // SAFETY: the job's own word of the table ([`Table::new`]).
+                unsafe { table.add(4 + 4 * index).write_volatile(job(source, kind, u32::from(self.times[index]))) };
+                return Some(place(i));
+            }
+            slot = (slot + 1) & mask;
         }
-        let i = self.times.len() as u32;
+        let i = self.count;
         if i == JOBS {
             return None;
         }
-        self.times.push(1);
-        self.known.insert(key, i);
+        self.count += 1;
+        self.times[i as usize] = 1;
+        self.keys[i as usize] = key;
+        self.slots[slot] = (i + 1) as u16;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);

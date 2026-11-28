@@ -528,6 +528,20 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
+    // Truncating modular arithmetic keeps only its low bits. Strip the
+    // extensions (or narrow constants) when the operands already have a
+    // value of the right width.
+    fn low_operand(&mut self, value: V, ty: Ty, bits: u32) -> Option<V> {
+        if let Some((_, k)) = self.int_k(value) {
+            return Some(self.k(ty, bits, k));
+        }
+        let V::Inst(i) = value else { return None };
+        let Op::Cast(Cast::ZExt | Cast::SExt, low) = self.insts[i as usize].op else {
+            return None;
+        };
+        (self.type_of(low) == ty).then_some(low)
+    }
+
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
@@ -683,7 +697,29 @@ impl Module {
                 if let Some((32, value)) = self.int_k(x) {
                     return Some(self.k(ty, 32, value.min(limit)));
                 }
-                self.unsigned_max(x, 6).filter(|&max| max <= limit).map(|_| x)
+                if self.unsigned_max(x, 6).is_some_and(|max| max <= limit) {
+                    return Some(x);
+                }
+                // A stricter outer clamp subsumes an inner clamp. Keep
+                // the stricter bound even when the original index is unknown.
+                if let V::Inst(inner) = x
+                    && let Op::Call(inner_f, ref inner_args) = self.insts[inner as usize].op
+                    && inner_f == f
+                    && let [opcode2, low, high] = inner_args[..]
+                    && opcode == opcode2
+                {
+                    let inner_value = match (self.int_k(low), self.int_k(high)) {
+                        (Some((32, k)), _) if k > limit => Some(high),
+                        (_, Some((32, k))) if k > limit => Some(low),
+                        _ => None,
+                    };
+                    if let Some(value) = inner_value {
+                        let bound = self.k(ty, 32, limit);
+                        self.insts[i as usize].op = Op::Call(f, vec![opcode, value, bound]);
+                        *changed = true;
+                    }
+                }
+                None
             }
             Op::Cast(op, x) => {
                 let from = self.type_of(x);
@@ -726,6 +762,16 @@ impl Module {
                                 k
                             };
                             return Some(self.k(ty, to, k));
+                        }
+                        if op == Cast::Trunc
+                            && let V::Inst(wide) = x
+                            && let Op::Bin(bin @ (Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor), a, b) =
+                                self.insts[wide as usize].op
+                            && let Some(a) = self.low_operand(a, ty, to)
+                            && let Some(b) = self.low_operand(b, ty, to)
+                        {
+                            self.insts[i as usize].op = Op::Bin(bin, a, b);
+                            *changed = true;
                         }
                         // Widened and narrowed again.
                         if op == Cast::Trunc
@@ -1419,6 +1465,38 @@ mod tests {
 
         m.optimise(FOLD | DEAD);
         assert_eq!(stores(&m, b), [vec![index, required], vec![bounded, zero]]);
+    }
+
+    #[test]
+    fn stricter_clamp_skips_the_inner_clamp_and_low_address_math_stays_narrow() {
+        let Kit { mut m, b, pure, reads, writes } = kit();
+        let (i32t, i64t) = (m.int(32), m.int(64));
+        let zero = m.i32(0);
+        let umin = m.i32(40);
+        let limit = m.i32(0x1fff);
+        let tighter = m.i32(0xfff);
+        let input = m.call(b, reads, vec![zero, zero]);
+        let inner = m.call(b, pure, vec![umin, limit, input]);
+        let outer = m.call(b, pure, vec![umin, inner, tighter]);
+        let wide = m.cast(b, Cast::SExt, input, i64t);
+        let delta = m.int_const(i64t, 0x1_0000_0010);
+        let added = m.bin(b, Bin::Add, wide, delta);
+        let low = m.cast(b, Cast::Trunc, added, i32t);
+        let wide_compare = m.cmp(b, pred::IUGT, added, wide);
+        let wide_result = m.cast(b, Cast::ZExt, wide_compare, i32t);
+        m.call(b, writes, vec![outer, low]);
+        m.call(b, writes, vec![wide_result, zero]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | DEAD);
+        let V::Inst(outer) = outer else { panic!("expected instruction") };
+        let V::Inst(low) = low else { panic!("expected instruction") };
+        assert!(matches!(&m.insts[outer as usize].op,
+            Op::Call(_, args) if args.as_slice() == [umin, input, tighter]));
+        assert!(matches!(m.insts[low as usize].op,
+            Op::Bin(Bin::Add, a, k) if a == input && m.int_k(k) == Some((32, 16))));
+        let V::Inst(wide_compare) = wide_compare else { panic!("expected instruction") };
+        assert!(matches!(m.insts[wide_compare as usize].op, Op::Cmp(_, a, _) if a == added));
+        m.write();
     }
 
     #[test]

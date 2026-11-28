@@ -385,6 +385,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// At least one translated stage may write an argument buffer.
+    pub(crate) stores_buffers: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -640,6 +642,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                stores_buffers: bound.iter().any(|s| s.translated().stores),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -693,6 +696,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                stores_buffers: bound.iter().any(|s| s.translated().stores),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -809,6 +813,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            stores_buffers: bound.iter().any(|s| s.translated().stores),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
