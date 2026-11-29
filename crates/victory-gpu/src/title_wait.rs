@@ -19,11 +19,16 @@ pub(crate) enum Bucket {
     FenceEventLatency,
     FencePoll,
     ResourceCreate,
-    DescriptorSync,
+    CreateCbv,
+    CreateSrv,
+    CreateUav,
+    CreatePlaced,
+    CopySimple,
+    CopyDescriptors,
     PipelineCreate,
 }
 
-const COUNT: usize = 13;
+const COUNT: usize = Bucket::PipelineCreate as usize + 1;
 
 const NAMES: [&str; COUNT] = [
     "present_wait",
@@ -37,7 +42,12 @@ const NAMES: [&str; COUNT] = [
     "fence_event_latency",
     "fence_poll",
     "resource_create",
-    "descriptor_sync",
+    "create_cbv",
+    "create_srv",
+    "create_uav",
+    "create_placed",
+    "copy_simple",
+    "copy",
     "pipeline_create",
 ];
 
@@ -119,6 +129,8 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let mut rows: Vec<(&'static str, f64, f64, f64)> = Vec::with_capacity(COUNT);
+    let mut methods = Vec::new();
+    let mut descriptors = (0, 0);
     let mut total_ms = 0.0;
     for i in 0..COUNT {
         let (mut ns, mut calls) = (0, 0);
@@ -133,11 +145,25 @@ pub(crate) fn line(frames: f64) {
         if ns == 0 && calls == 0 {
             continue;
         }
+        if (Bucket::CreateCbv as usize..=Bucket::CopyDescriptors as usize).contains(&i) {
+            descriptors.0 += ns;
+            descriptors.1 += calls;
+            methods.push((NAMES[i], ns, calls));
+            continue;
+        }
         let ms_per_frame = ns as f64 / 1e6 / frames;
         let calls_per_frame = calls as f64 / frames;
         let us_per_call = if calls > 0 { ns as f64 / 1e3 / calls as f64 } else { 0.0 };
         total_ms += ms_per_frame;
         rows.push((NAMES[i], ms_per_frame, calls_per_frame, us_per_call));
+    }
+    if !methods.is_empty() {
+        let ms = descriptors.0 as f64 / 1e6 / frames;
+        total_ms += ms;
+        rows.push((
+            "descriptor_sync", ms, descriptors.1 as f64 / frames,
+            descriptors.0 as f64 / 1e3 / descriptors.1.max(1) as f64,
+        ));
     }
     if rows.is_empty() {
         return;
@@ -155,4 +181,13 @@ pub(crate) fn line(frames: f64) {
         "title wait profile per frame (VICTORY_TITLE_WAIT_PROFILE=1, sum={total_ms:.2}ms): {}",
         parts.join(", ")
     );
+    if !methods.is_empty() {
+        methods.sort_by_key(|&(_, ns, _)| std::cmp::Reverse(ns));
+        let methods: Vec<_> = methods.into_iter().map(|(name, ns, calls)| {
+            let ms = ns as f64 / 1e6 / frames;
+            let us = ns as f64 / 1e3 / calls.max(1) as f64;
+            format!("{name}={ms:.2}ms ({:.0}x, {us:.3}us)", calls as f64 / frames)
+        }).collect();
+        tracing::info!("descriptor_sync methods per frame (VICTORY_TITLE_WAIT_PROFILE=1): {}", methods.join(", "));
+    }
 }

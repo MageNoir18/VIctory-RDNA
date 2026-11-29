@@ -9,8 +9,7 @@
 //! draws' and dispatches' descriptor tables and much else (constants, list
 //! nodes). The tables are filled one 32-byte record at a time by six stores
 //! in two functions (+0x4d9efd0, +0x4eec8e0); views made by our calls
-//! (`Create*View`, `CopyDescriptors*`) are mirrored where they are made
-//! (`descriptor::mirror`). What the layer did before: the write watch's
+//! (`Create*View`, `CopyDescriptors*`) also mark their slots. What the layer did before: the write watch's
 //! changed 64 KiB pages of the heap, every slot on them read and compared
 //! with the one last seen (~290 pages, ~600,000 slots, 15-16 ms a frame of
 //! the heap-sync thread, 5-7 of it asking the watch, run port1-3).
@@ -105,15 +104,15 @@ static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None
 
 /// A placed shader-visible view heap of `count` records at `start`: the
 /// first such is the one whose slots are marked. Whether it is.
-pub(crate) fn adopt(start: u64, count: u32) -> bool {
-    working() && adopt_now(start, count)
+pub(crate) fn adopt(start: u64, count: u32) -> Option<ApiMarks> {
+    working().then(|| adopt_now(start, count)).flatten()
 }
 
-fn adopt_now(start: u64, count: u32) -> bool {
+fn adopt_now(start: u64, count: u32) -> Option<ApiMarks> {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.is_some() {
         tracing::info!(start = format_args!("{start:#x}"), count, "renderer port 2: another placed view heap, looked at by its pages as before");
-        return false;
+        return None;
     }
     let count = count as usize;
     let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
@@ -134,7 +133,7 @@ fn adopt_now(start: u64, count: u32) -> bool {
         stores = IMAGE[2].load(Relaxed),
         "renderer port 2: the title's view heap's slots are told by its record stores and our calls, not looked for on its pages (VICTORY_PORT_DESCRIPTORS)"
     );
-    true
+    Some(ApiMarks { slots, chunks })
 }
 
 /// The heap at `start` goes: nothing more is marked for it.
@@ -152,37 +151,34 @@ pub(crate) fn adopted(start: u64) -> bool {
     ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|a| a.start == start)
 }
 
-/// Marks the slot at `handle` (a record our own calls wrote), if it is in the
-/// marked heap.
-#[inline]
-pub(crate) fn mark_api_range(handle: u64, step: u64, count: u64) {
-    let len = MARKS.len.load(Acquire);
-    if len == 0 {
-        return;
-    }
-    let at = handle.wrapping_sub(MARKS.start.load(Relaxed));
-    if at >= len {
-        return;
-    }
-    let first = (at / 32) as usize;
-    let last = ((at + (count - 1) * step).min(len - 1) / 32) as usize;
-    let slots = MARKS.slots.load(Relaxed);
-    let chunks = MARKS.chunks.load(Relaxed);
-    for chunk in first / CHUNK..=last / CHUNK {
-        // SAFETY: the live heap's maps cover this range, clipped to its length.
-        unsafe {
-            for slot in first.max(chunk * CHUNK)..=last.min((chunk + 1) * CHUNK - 1) {
-                (*slots.add(slot)).store(1, Release);
+/// The maps of one adoption, kept alive even if its heap is replaced.
+pub(crate) struct ApiMarks {
+    slots: &'static [AtomicU8],
+    chunks: &'static [AtomicU8],
+}
+
+impl ApiMarks {
+    pub(crate) fn mark(&self, first: u32, last: u32) {
+        let (first, last) = (first as usize, last as usize);
+        for chunk in first / CHUNK..=last / CHUNK {
+            for slot in &self.slots[first.max(chunk * CHUNK)..=last.min((chunk + 1) * CHUNK - 1)] {
+                slot.store(1, Release);
             }
-            (*chunks.add(chunk)).store(1, Release);
+            self.chunks[chunk].store(1, Release);
         }
+        MARKED_BY_US.fetch_add((last - first + 1) as u64, Relaxed);
     }
-    MARKED_BY_US.fetch_add((last - first + 1) as u64, Relaxed);
 }
 
 #[cfg(test)]
 fn mark(handle: u64) {
-    mark_api_range(handle, 32, 1);
+    let adopted = ADOPTED.read().unwrap();
+    if let Some(a) = adopted.as_ref() {
+        let index = handle.wrapping_sub(a.start) / 32;
+        if index < a.count as u64 {
+            ApiMarks { slots: a.slots, chunks: a.chunks }.mark(index as u32, index as u32);
+        }
+    }
 }
 
 /// Whether slot `index`'s mark is set (told, not yet taken).
@@ -591,7 +587,7 @@ mod tests {
     fn a_copy_marks_the_slots_it_wrote() {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let start = 0x2000_0000u64;
-        assert!(adopt_now(start, 1000));
+        assert!(adopt_now(start, 1000).is_some());
         assert_eq!(mark_range(start + 32 * 10 + 16, 64), 3); // slots 10, 11, 12
         assert_eq!(mark_range(start - 64, 64), 0);
         assert_eq!(mark_range(start - 16, 32), 1); // slot 0
@@ -622,7 +618,7 @@ mod tests {
     fn marked_slots_are_taken_once_as_runs() {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let start = 0x1000_0000u64;
-        assert!(adopt_now(start, 1000));
+        assert!(adopt_now(start, 1000).is_some());
         assert!(adopted(start) && !adopted(start + 32));
         let store = |slot: usize| {
             let a = ADOPTED.read().unwrap();

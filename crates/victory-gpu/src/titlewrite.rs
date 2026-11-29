@@ -178,12 +178,18 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 ///
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
+#[inline]
 pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
     // SAFETY: by the caller.
     unsafe {
-        let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
-        if crate::toggled!("VICTORY_SAME_RECORDS") && there() {
-            add(8);
+        let skip_same = crate::toggled!("VICTORY_SAME_RECORDS");
+        match n {
+            16 => return put_record::<2>(to, from, skip_same),
+            32 => return put_record::<4>(to, from, skip_same),
+            _ => {}
+        }
+        if skip_same && std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n) {
+            same_descriptor();
             return;
         }
         if n == 0 || !copies_on() || !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
@@ -192,6 +198,32 @@ pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
         }
         in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
     }
+}
+
+#[inline]
+unsafe fn put_record<const WORDS: usize>(to: *mut u8, from: *const u8, skip_same: bool) {
+    let len = size_of::<[u64; WORDS]>();
+    // SAFETY: one complete descriptor, possibly unaligned or overlapping.
+    let record = unsafe { from.cast::<[u64; WORDS]>().read_unaligned() };
+    if skip_same && record == unsafe { to.cast::<[u64; WORDS]>().read_unaligned() } {
+        same_descriptor();
+        return;
+    }
+    if !copies_on() || !crate::watch::guards_any(to as usize, len) || overlap(to as usize, from as usize, len) {
+        // SAFETY: the complete source is already in `record`.
+        unsafe { to.cast::<[u64; WORDS]>().write_unaligned(record) };
+        return;
+    }
+    in_pieces(to as usize, len, |_, _, _| false, |at, offset, len| {
+        // SAFETY: this part is within the descriptor saved on our stack.
+        unsafe { std::ptr::copy_nonoverlapping(record.as_ptr().cast::<u8>().add(offset), at as *mut u8, len) };
+    });
+}
+
+#[inline]
+fn same_descriptor() {
+    #[cfg(any(test, feature = "diagnostics"))]
+    add(8);
 }
 
 /// Whether the two ranges meet, if only in a block (of which only one might
