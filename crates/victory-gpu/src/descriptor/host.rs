@@ -3001,13 +3001,29 @@ impl HostHeap {
             let start = views.start;
             let step = views.step;
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+            let now = super::view_revision();
             let made = match views.made.entry(words) {
                 Entry::Occupied(entry) => {
                     let made = entry.into_mut();
-                    if made.recording != recording {
-                        if revision != super::view_revision() {
+                    let refresh = if list_views_kept() {
+                        // Views were released since it was looked at: kept
+                        // only if its words still name the view it was made
+                        // from, and looked at again as a new one would be.
+                        let released = made.revision != now;
+                        if released {
+                            if super::view_at(words[1], words[2]).as_ref() != Some(&made.view) {
+                                return None;
+                            }
+                            made.revision = now;
+                        }
+                        made.recording != recording || released
+                    } else {
+                        if made.recording != recording && revision != now {
                             return None;
                         }
+                        made.recording != recording
+                    };
+                    if refresh {
                         if made.stamp.is_none_or(|stamp| !stamp.still_shows(&made.view)) {
                             let mut stamp = None;
                             let kept = make_twinned_stamped(
@@ -3026,6 +3042,8 @@ impl HostHeap {
                     if at >= ListViews::SLOTS {
                         return None;
                     }
+                    // (`now` was read before the view was looked up: a
+                    // release meanwhile has the entry looked at again.)
                     let view = super::view_at(words[1], words[2])?;
                     // (A constant buffer's bytes are copied for each draw.)
                     if matches!(view, View::Constant(..)) {
@@ -3040,7 +3058,7 @@ impl HostHeap {
                         ready: (0, 0, false),
                         tabled: None,
                     };
-                    entry.insert(ListView { view, at, twin, kept, listed, recording, stamp })
+                    entry.insert(ListView { view, at, twin, kept, listed, recording, stamp, revision: now })
                 }
             };
             copies.copies.push(SnapshotCopy {
@@ -6629,6 +6647,23 @@ struct ListView {
     listed: Listed,
     recording: u64,
     stamp: Option<TextureTemplate>,
+    /// The views' revision ([`super::view_revision`]) it was last found
+    /// alive at ([`list_views_kept`]).
+    revision: u64,
+}
+
+/// Whether this thread's cached views ([`HostHeap::make_listed`]) outlive a
+/// release of some title resource (`VICTORY_LIST_VIEWS_KEEP=0`: all of them
+/// are made again, as before).
+///
+/// Any release emptied every recording thread's cache. While the world
+/// streams the title releases resources all through the frame, so most
+/// fresh tables made all their views again with the host (descriptor table
+/// snapshots were most of `execute_indirect`'s 41 us, runs t10 and prof).
+/// The record's words name one view for good (a released one's generation
+/// moves on), so an entry is checked by looking its words up again.
+pub(crate) fn list_views_kept() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_KEEP")
 }
 
 #[derive(Clone, Copy)]
@@ -6711,7 +6746,10 @@ pub(crate) fn begin_listed_snapshot() {
             && let Some(views) = views.as_mut()
         {
             let (frame, revision) = (crate::frame::current(), super::view_revision());
-            if views.frame != frame || views.revision != revision || views.made.len() >= (ListViews::SLOTS / 2) as usize {
+            // (With [`list_views_kept`] a released view does not empty the
+            // cache: each entry is looked at again when next used.)
+            let released = views.revision != revision && !list_views_kept();
+            if views.frame != frame || released || views.made.len() >= (ListViews::SLOTS / 2) as usize {
                 views.made.clear();
                 views.frame = frame;
                 views.revision = revision;

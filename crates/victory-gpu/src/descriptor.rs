@@ -1762,35 +1762,56 @@ fn wait_for(resource: usize, handle: u64) {
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
-            // Only if the slot still holds a view of that texture: the
-            // title may have written it since (and a view of another
-            // texture without a host copy must go on waiting).
-            // (Looked up first: the handle is read only while its heap is
-            // there.)
-            // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
-                continue;
-            };
-            // SAFETY: a registered heap, live while the lock is held.
-            let heap = unsafe { &*(at as *const Heap) };
-            let Some(index) = heap.index(handle) else {
-                continue;
-            };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
-                _ => false,
-            };
-            if same && let Some(Some(host)) = heap.host.heap.get() {
-                host.mirror(index, handle, true);
-            }
+    if made.is_empty() {
+        return;
+    }
+    // All the slots at once, under one lock: while an area streams in,
+    // thousands of textures get their host copy between two submissions,
+    // and the submitting thread took the lock, the heaps' lock and made
+    // the slots one at a time (run t33: part of 12-28 ms of "heaps+waiting").
+    let slots: Vec<(usize, u64)> = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        made.iter()
+            .filter_map(|&resource| Some((resource, waiting.remove(&resource)?)))
+            .flat_map(|(resource, handles)| handles.into_iter().map(move |handle| (resource, handle)))
+            .collect()
+    };
+    if slots.is_empty() {
+        return;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let make = |&(resource, handle): &(usize, u64)| {
+        // Only if the slot still holds a view of that texture: the
+        // title may have written it since (and a view of another
+        // texture without a host copy must go on waiting).
+        // (Looked up first: the handle is read only while its heap is
+        // there.)
+        let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+            return;
+        };
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(index) = heap.index(handle) else {
+            return;
+        };
+        let same = match view(handle) {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            _ => false,
+        };
+        if same && let Some(Some(host)) = heap.host.heap.get() {
+            host.mirror(index, handle, true);
         }
+    };
+    // A few: here. More: beside one another, as the heaps' records are
+    // (each slot has its own lock in `mirror`).
+    const JOB: usize = 64;
+    if slots.len() <= JOB {
+        slots.iter().for_each(make);
+    } else {
+        crate::land::each_view(true, slots.len().div_ceil(JOB), &|job| {
+            slots[job * JOB..((job + 1) * JOB).min(slots.len())].iter().for_each(make);
+        });
     }
 }
 
