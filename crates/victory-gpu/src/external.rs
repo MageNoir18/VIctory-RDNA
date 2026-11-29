@@ -17,6 +17,26 @@ pub fn host_device() -> Option<ID3D12Device> {
 /// The active host list for one synchronous external recording call.
 pub struct Recording<'a>(&'a crate::host::HostList);
 
+pub(crate) type Work = Box<dyn FnOnce(&Recording<'_>) + Send>;
+
+/// An owned guest resource reference for a deferred recording.
+pub struct ResourceRef(usize);
+
+impl ResourceRef {
+    /// # Safety
+    /// `resource` must be a live guest resource object.
+    pub unsafe fn new(resource: This) -> Self {
+        crate::object::add_ref(resource);
+        Self(resource as usize)
+    }
+}
+
+impl Drop for ResourceRef {
+    fn drop(&mut self) {
+        crate::resource::resource_release(self.0 as This);
+    }
+}
+
 impl Recording<'_> {
     /// Move a title texture to the state the provider will see. The list
     /// holds the backing resource through submission.
@@ -62,6 +82,21 @@ pub fn finish_submitted() {
 /// dispatch.
 pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
     let list = crate::list::thin::for_external(list)?;
+    record_into(list, f)
+}
+
+/// Whether an open thin list can record an owned operation for its worker.
+pub fn can_defer(list: This) -> bool {
+    crate::list::thin::can_defer_external(list)
+}
+
+/// Append an operation to the open thin list after its preceding commands.
+/// Call only after checking [`can_defer`], on the list's recording thread.
+pub fn defer(list: This, f: impl FnOnce(&Recording<'_>) + Send + 'static) {
+    crate::list::thin::defer_external(list, Box::new(f));
+}
+
+pub(crate) fn record_into<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
     let mut out = None;
     crate::list::with_state(list, |host, state| {
         out = Some(f(&Recording(host)));

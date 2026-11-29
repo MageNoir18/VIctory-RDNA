@@ -664,18 +664,29 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _prof = crate::title_wait::scope(crate::title_wait::Bucket::ListClose);
+    close_recording(this);
+    S_OK
+}
+
+fn close_recording(this: This) {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
     }
-    S_OK
+    #[cfg(not(windows))]
+    let _ = this;
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
     let _prof = crate::title_wait::scope(crate::title_wait::Bucket::ListReset);
+    reset_recording(this, pipeline);
+    S_OK
+}
+
+fn reset_recording(this: This, pipeline: This) {
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
@@ -704,7 +715,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
-    S_OK
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and

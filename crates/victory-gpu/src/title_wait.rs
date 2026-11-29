@@ -2,7 +2,7 @@
 //! (`VICTORY_TITLE_WAIT_PROFILE=1`; off by default, zero overhead when off).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -41,8 +41,22 @@ const NAMES: [&str; COUNT] = [
     "pipeline_create",
 ];
 
-static NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
-static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+#[repr(align(64))]
+struct Counters {
+    ns: [AtomicU64; COUNT],
+    calls: [AtomicU64; COUNT],
+}
+
+static COUNTERS: [Counters; 64] = [const {
+    Counters {
+        ns: [const { AtomicU64::new(0) }; COUNT],
+        calls: [const { AtomicU64::new(0) }; COUNT],
+    }
+}; 64];
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) % COUNTERS.len();
+}
 
 #[inline]
 pub(crate) fn on() -> bool {
@@ -80,14 +94,16 @@ pub(crate) fn scope(bucket: Bucket) -> Scope {
 #[inline]
 pub(crate) fn record(bucket: Bucket, ns: u64) {
     let idx = bucket as usize;
-    NS[idx].fetch_add(ns, Relaxed);
-    CALLS[idx].fetch_add(1, Relaxed);
+    SHARD.with(|&shard| {
+        COUNTERS[shard].ns[idx].fetch_add(ns, Relaxed);
+        COUNTERS[shard].calls[idx].fetch_add(1, Relaxed);
+    });
 }
 
 #[inline]
 pub(crate) fn count(bucket: Bucket) {
     if on() {
-        CALLS[bucket as usize].fetch_add(1, Relaxed);
+        SHARD.with(|&shard| COUNTERS[shard].calls[bucket as usize].fetch_add(1, Relaxed));
     }
 }
 
@@ -105,8 +121,15 @@ pub(crate) fn line(frames: f64) {
     let mut rows: Vec<(&'static str, f64, f64, f64)> = Vec::with_capacity(COUNT);
     let mut total_ms = 0.0;
     for i in 0..COUNT {
-        let ns = NS[i].swap(0, Relaxed);
-        let calls = CALLS[i].swap(0, Relaxed);
+        let (mut ns, mut calls) = (0, 0);
+        for shard in &COUNTERS {
+            if shard.ns[i].load(Relaxed) != 0 {
+                ns += shard.ns[i].swap(0, Relaxed);
+            }
+            if shard.calls[i].load(Relaxed) != 0 {
+                calls += shard.calls[i].swap(0, Relaxed);
+            }
+        }
         if ns == 0 && calls == 0 {
             continue;
         }

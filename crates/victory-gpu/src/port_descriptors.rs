@@ -155,7 +155,7 @@ pub(crate) fn adopted(start: u64) -> bool {
 /// Marks the slot at `handle` (a record our own calls wrote), if it is in the
 /// marked heap.
 #[inline]
-pub(crate) fn mark(handle: u64) {
+pub(crate) fn mark_api_range(handle: u64, step: u64, count: u64) {
     let len = MARKS.len.load(Acquire);
     if len == 0 {
         return;
@@ -164,13 +164,25 @@ pub(crate) fn mark(handle: u64) {
     if at >= len {
         return;
     }
-    let slot = (at / 32) as usize;
-    // SAFETY: the maps are leaked, as long as the length says.
-    unsafe {
-        (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        (*MARKS.chunks.load(Relaxed).add(slot / CHUNK)).store(1, Release);
+    let first = (at / 32) as usize;
+    let last = ((at + (count - 1) * step).min(len - 1) / 32) as usize;
+    let slots = MARKS.slots.load(Relaxed);
+    let chunks = MARKS.chunks.load(Relaxed);
+    for chunk in first / CHUNK..=last / CHUNK {
+        // SAFETY: the live heap's maps cover this range, clipped to its length.
+        unsafe {
+            for slot in first.max(chunk * CHUNK)..=last.min((chunk + 1) * CHUNK - 1) {
+                (*slots.add(slot)).store(1, Release);
+            }
+            (*chunks.add(chunk)).store(1, Release);
+        }
     }
-    MARKED_BY_US.fetch_add(1, Relaxed);
+    MARKED_BY_US.fetch_add((last - first + 1) as u64, Relaxed);
+}
+
+#[cfg(test)]
+fn mark(handle: u64) {
+    mark_api_range(handle, 32, 1);
 }
 
 /// Whether slot `index`'s mark is set (told, not yet taken).

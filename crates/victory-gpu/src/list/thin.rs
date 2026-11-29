@@ -92,6 +92,9 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() == 0 {
+            self.words = words_buffer();
+        }
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
@@ -107,7 +110,8 @@ impl Front {
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(None);
+            self.words = words_buffer();
         }
     }
 
@@ -131,7 +135,8 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(None);
+            self.words = words_buffer();
         }
     }
 
@@ -186,17 +191,16 @@ impl Front {
         }
     }
 
-    fn hand_over(&mut self) {
+    fn hand_over(&mut self, external: Option<crate::external::Work>) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        if self.words.is_empty() && external.is_none() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
-        let words = std::mem::replace(&mut self.words, fresh);
+        let chunk = Chunk { words: std::mem::take(&mut self.words), external };
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back(chunk);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -206,12 +210,12 @@ impl Front {
     }
 
     fn close(&mut self) {
-        if self.closed {
+        if self.closed || self.recording.is_none() {
             return;
         }
-        self.put(CLOSE, &[]);
+        self.words.push(CLOSE);
         self.closed = true;
-        self.hand_over();
+        self.hand_over(None);
     }
 }
 
@@ -221,7 +225,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -281,7 +285,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<Chunk>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -292,6 +296,11 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+}
+
+struct Chunk {
+    words: Vec<u64>,
+    external: Option<crate::external::Work>,
 }
 
 impl Recording {
@@ -337,34 +346,39 @@ impl Recording {
                     }
                     return;
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+                (chunk, inner.back)
+            };
+            let back = if back == 0 {
+                // Only the scheduled worker can install the back list.
+                let back = back_list(self.kind);
+                held(&self.inner).back = back as usize;
+                back
+            } else {
+                back as This
             };
             let began = std::time::Instant::now();
             let left = || self.abandoned.load(Acquire);
             let (calls, closed) = if let Some(worker_times) = worker_times {
                 let mut timings = [OpTime::ZERO; UNKNOWN_OP + 1];
-                let result = translate::<true>(back, &chunk, left, &mut timings);
+                let result = translate::<true>(back, &chunk.words, chunk.external, left, &mut timings);
                 for (total, time) in held(worker_times).iter_mut().zip(timings) {
                     total.add(time);
                 }
                 result
             } else {
-                translate::<false>(back, &chunk, left, &mut [])
+                translate::<false>(back, &chunk.words, chunk.external, left, &mut [])
             };
             translated += calls;
             micros += began.elapsed().as_micros() as u64;
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
+            inner.kept.push(chunk.words);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
-                give_back(kept);
+                give_back(kept.into_iter());
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
             }
@@ -375,37 +389,51 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.kept.drain(..));
+        for Chunk { words, external } in inner.chunks.drain(..) {
+            // Dropping provider work may take its context lock.
+            drop(external);
+            give_back(std::iter::once(words));
+        }
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
-                super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            // The next worker closes an abandoned back list before reuse.
+            held(&BACKS).push((inner.back, inner.closed));
         }
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
+fn give_back(mut streams: impl Iterator<Item = Vec<u64>>) {
+    let Some(first) = streams.next() else { return };
     let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+    for mut s in std::iter::once(first).chain(streams) {
+        if words.len() < 1024 && (CHUNK..=16 * CHUNK).contains(&s.capacity()) {
             s.clear();
             words.push(s);
         }
     }
 }
 
+fn words_buffer() -> Vec<u64> {
+    held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    let recycled = held(&BACKS).pop();
+    if let Some((back, closed)) = recycled {
+        if !closed {
+            super::close_recording(back as This);
+        }
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
+    super::close_recording(list);
     list
 }
 
@@ -532,7 +560,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
-    front.hand_over();
+    front.hand_over(None);
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
     if inner.scheduled {
@@ -542,6 +570,22 @@ pub(crate) fn for_external(this: This) -> Option<This> {
         inner.waiting_for_back = false;
     }
     (inner.back != 0).then_some(inner.back as This)
+}
+
+pub(crate) fn defer_external(this: This, work: crate::external::Work) {
+    let front = front(this);
+    // The same thread checked the open recording and still owns its front.
+    front.after_barrier_group = false;
+    front.hand_over(Some(work));
+    front.words = words_buffer();
+}
+
+pub(crate) fn can_defer_external(this: This) -> bool {
+    if this.is_null() || super::host_list(this).is_some() {
+        return false;
+    }
+    let front = front(this);
+    !front.closed && front.recording.is_some()
 }
 
 /// An argument as a word.
@@ -658,13 +702,15 @@ special! {
     CLEAR_RTV = 14,
     CLEAR_DSV = 15,
     COPY_TEXTURE = 16,
+    EXTERNAL = 17,
 }
-const UNKNOWN_OP: usize = COPY_TEXTURE as usize + 1;
+const UNKNOWN_OP: usize = EXTERNAL as usize + 1;
 
 fn category(op: u64) -> usize {
     use Plain::*;
     match op {
         n if n == DRAW as u64 || n == DRAW_INDEXED as u64 => 0,
+        EXTERNAL => 1,
         n if n == DISPATCH as u64 || n == DISPATCH_X as u64 || n == DISPATCH_MESH as u64 || n == DISPATCH_MESH_X as u64 => 1,
         n if n == EXECUTE_INDIRECT as u64 => 2,
         n if n == COMPUTE_TABLE as u64 || n == GRAPHICS_TABLE as u64 => 3,
@@ -711,6 +757,7 @@ fn record(handle: u64) -> [u64; RECORD] {
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
 extern "system" fn list_close(this: This) -> HRESULT {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::ListClose);
     front(this).close();
     S_OK
 }
@@ -718,6 +765,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::ListReset);
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
     front(this).begin(kind, pipeline);
@@ -912,7 +960,13 @@ fn overwritten(op: u64, words: &[u64], next: &[u64]) -> bool {
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate<const PROFILE: bool>(list: This, stream: &[u64], left: impl Fn() -> bool, timings: &mut [OpTime]) -> (u64, bool) {
+fn translate<const PROFILE: bool>(
+    list: This,
+    stream: &[u64],
+    external: Option<crate::external::Work>,
+    left: impl Fn() -> bool,
+    timings: &mut [OpTime],
+) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -952,12 +1006,10 @@ fn translate<const PROFILE: bool>(list: This, stream: &[u64], left: impl Fn() ->
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                super::reset_recording(list, w[0] as This);
             }
             CLOSE => {
-                super::close(list);
+                super::close_recording(list);
                 closed = true;
             }
             BARRIER => {
@@ -1031,6 +1083,11 @@ fn translate<const PROFILE: bool>(list: This, stream: &[u64], left: impl Fn() ->
             }
             _ => {}
         }
+    }
+    if let Some(work) = external.filter(|_| !left()) {
+        let _timer = PROFILE.then(|| OpTimer { time: &mut timings[EXTERNAL as usize], start: std::time::Instant::now() });
+        crate::external::record_into(list, work);
+        calls += 1;
     }
     (calls, closed)
 }
@@ -1110,6 +1167,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn abandoning_a_chunk_drops_its_external_work_without_running_it() {
+        struct Ticket(Arc<AtomicBool>);
+        impl Drop for Ticket {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ticket = Ticket(dropped.clone());
+        let external = Box::new(move |_: &crate::external::Recording<'_>| {
+            drop(ticket);
+            panic!("an abandoned external command ran");
+        });
+        let result = translate::<false>(std::ptr::null(), &[], Some(external), || true, &mut []);
+        assert_eq!(result, (0, false));
+        assert!(dropped.load(Relaxed));
+    }
+
+    #[test]
     fn adjacent_state_only_skips_fully_overwritten_slots_and_ranges() {
         let command = |op: u64, len: u64| op | len << 16;
         let table = Plain::GRAPHICS_TABLE as u64;
@@ -1169,11 +1245,11 @@ mod tests {
         let stream = [BARRIER_GROUPS | 1 << 16, 0, BARRIER_GROUPS | 1 << 16, 0];
         let mut times = [OpTime::ZERO; UNKNOWN_OP + 1];
         let list = std::ptr::null();
-        assert_eq!(translate::<true>(list, &stream, || true, &mut times), (2, false));
+        assert_eq!(translate::<true>(list, &stream, None, || true, &mut times), (2, false));
         assert_eq!(times[BARRIER_GROUPS as usize].calls, 0);
-        assert_eq!(translate::<true>(list, &stream, || false, &mut times), (2, false));
+        assert_eq!(translate::<true>(list, &stream, None, || false, &mut times), (2, false));
         assert_eq!(times[BARRIER_GROUPS as usize].calls, 2);
-        assert_eq!(translate::<false>(list, &stream, || false, &mut []), (2, false));
+        assert_eq!(translate::<false>(list, &stream, None, || false, &mut []), (2, false));
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub(crate) struct Heap {
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
+    /// API writes to the adopted view heap are mirrored before submission.
+    #[cfg(windows)]
+    api_writes: Option<host::Slots>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
@@ -131,35 +134,98 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+static HEAP_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+thread_local! {
+    // An address interval with no shader-visible heaps, valid until registration changes.
+    static CPU_ONLY: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Mirrors a contiguous destination range. CPU-only slots need no host view.
+#[cfg(windows)]
+fn mirror_range(mut handle: u64, step: u64, count: u32) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let last = handle + u64::from(count - 1) * step;
+    if CPU_ONLY.with(|known| {
+        let (revision, start, end) = known.get();
+        start <= handle && last < end && revision == HEAP_REVISION.load(Acquire)
+    }) {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
-        return;
-    };
-    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-    // the `SHADER_HEAPS` lock we hold here.
-    let heap = unsafe { &*(at as *const Heap) };
-    let Some(index) = heap.index(handle) else {
-        return;
-    };
-    // Renderer port #2: its record is looked at again with the title's own.
-    crate::port_descriptors::mark(handle);
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
+    while handle <= last {
+        if let Some(&(_, end, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) {
+            let through = handle + (last.min(end - 1) - handle) / step * step;
+            // SAFETY: registered heaps stay alive while this read lock is held.
+            let heap = unsafe { &*(at as *const Heap) };
+            if let (Some(first), Some(last)) = (heap.index(handle), heap.index(through)) {
+                let port_count = (through - handle) / step + 1;
+                crate::port_descriptors::mark_api_range(handle, step, port_count);
+                if let Some(dirty) = &heap.api_writes {
+                    dirty.put_range(first, last);
+                } else {
+                    let indices = || (handle..=through).step_by(step as usize).filter_map(|h| heap.index(h).map(|i| (i, h)));
+                    let host = match heap.host.get() {
+                        Some(host) => host,
+                        None => {
+                            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(host) = heap.host.get() else {
+                                pending.extend(indices().map(|(i, _)| i));
+                                handle = through + step;
+                                continue;
+                            };
+                            host
+                        }
+                    };
+                    if let Some(host) = host {
+                        for (index, handle) in indices() {
+                            host.mirror(index, handle, false);
+                        }
+                    }
+                }
             }
+            handle = through + step;
+        } else {
+            let start = heaps.iter().map(|&(_, end, _)| end).filter(|&end| end <= handle).max().unwrap_or(0);
+            let end = heaps.iter().map(|&(start, _, _)| start).filter(|&start| start > handle).min().unwrap_or(u64::MAX);
+            CPU_ONLY.with(|known| known.set((HEAP_REVISION.load(Relaxed), start, end)));
+            if last < end {
+                break;
+            }
+            handle += (end - handle).div_ceil(step) * step;
         }
+    }
+}
+
+/// Before a submission uses a heap by index, make its outstanding API writes.
+/// A draw that uses a table can also mirror the record directly while recording.
+#[cfg(windows)]
+pub(crate) fn flush_api_writes() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive while this read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(dirty), Some(Some(host))) = (&heap.api_writes, heap.host.get()) else { continue };
+        let dirty = dirty.take();
+        let start = heap.start;
+        const JOB: usize = 128;
+        crate::land::each_view(true, dirty.len().div_ceil(JOB), &|job| {
+            let from = job * JOB;
+            for &index in &dirty[from..(from + JOB).min(dirty.len())] {
+                if index >= host.count() {
+                    continue;
+                }
+                let handle = start + u64::from(index) * 32;
+                let mut bytes = [0; 12];
+                // Placed memory can have been unmapped since the API call.
+                if crate::host::read_into(handle as *const u8, &mut bytes) {
+                    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+                    host.mirror_words(index, handle, false, words);
+                }
+            }
+        });
     }
 }
 
@@ -956,9 +1022,14 @@ pub(crate) fn constant_slot(
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Release;
+        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS) {
+            return;
+        }
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        HEAP_REVISION.fetch_add(1, Release);
         crate::port_descriptors::let_go(self.start);
     }
 }
@@ -1511,9 +1582,15 @@ fn record(handle: u64, view: View) {
     }
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    unsafe {
+        let slot = handle as *mut [u32; 3];
+        let words = [VIEW_TAG, i, generation];
+        if slot.read_unaligned() != words {
+            slot.write_unaligned(words);
+        }
+    };
     #[cfg(windows)]
-    mirror(handle);
+    mirror_range(handle, 1, 1);
 }
 
 #[cfg(windows)]
@@ -1683,8 +1760,15 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
+    copy_range(count, dst, src, step);
+}
+
+fn copy_range(count: u32, dst: u64, src: u64, step: u64) {
+    if count == 0 || dst == 0 || src == 0 {
+        return;
+    }
     let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
+    if dst != src {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         unsafe {
@@ -1695,11 +1779,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
-        #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
     }
+    #[cfg(windows)]
+    mirror_range(dst, step, count);
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered
@@ -1721,9 +1803,9 @@ pub(crate) extern "system" fn copy(
     };
     // Each range as (start, count); a null size array means one descriptor
     // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| {
         (0..n as usize)
-            .map(|i| {
+            .map(move |i| {
                 // SAFETY: the title passes `n` starts and sizes (or null sizes).
                 unsafe {
                     (
@@ -1732,13 +1814,12 @@ pub(crate) extern "system" fn copy(
                     )
                 }
             })
-            .collect()
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes);
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -1747,7 +1828,7 @@ pub(crate) extern "system" fn copy(
                 (to, room) = next;
             }
             let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
+            copy_range(n, to, from, u64::from(step));
             let bytes = u64::from(n) * u64::from(step);
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
@@ -1809,7 +1890,8 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
-    let heap = Box::new(Heap {
+    #[allow(unused_mut)]
+    let mut heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
         start,
@@ -1819,20 +1901,26 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
+        api_writes: None,
+        #[cfg(windows)]
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
-    // Renderer port #2: the title's own stores tell this heap's slots.
-    #[cfg(windows)]
-    if placed && visible && desc.kind == VIEWS_KIND {
-        crate::port_descriptors::adopt(start, desc.count);
-    }
     #[cfg(windows)]
     if visible {
-        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        // Renderer port #2: the title's own stores tell this heap's slots.
+        if placed && desc.kind == VIEWS_KIND
+            && crate::port_descriptors::adopt(start, desc.count)
+            && heap.written.is_some()
+            && sync_on()
+        {
+            heap.api_writes = Some(host::Slots::new(desc.count as usize));
+        }
+        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         heaps.push((start, start + size, at));
+        HEAP_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -1959,6 +2047,25 @@ mod tests {
         assert_eq!(increment_size(null, 9), 0);
         let bad = HeapDesc { kind: 9, ..desc };
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
+    }
+
+    #[test]
+    fn ranged_copy_preserves_order_across_source_and_destination_boundaries() {
+        let source = [[1u8; 32], [2; 32], [3; 32], [4; 32]];
+        let mut destination = [[0u8; 32]; 5];
+        let src = source.as_ptr() as u64;
+        let dst = destination.as_mut_ptr() as u64;
+        copy(
+            std::ptr::null(),
+            3,
+            [dst, dst + 32, dst + 64].as_ptr(),
+            [0, 1, 3].as_ptr(),
+            2,
+            [src + 32, src].as_ptr(),
+            [3, 1].as_ptr(),
+            VIEWS_KIND,
+        );
+        assert_eq!(destination, [[0; 32], [2; 32], [3; 32], [4; 32], [1; 32]]);
     }
 
     /// A descriptor copied into a placed heap as bytes is mirrored before

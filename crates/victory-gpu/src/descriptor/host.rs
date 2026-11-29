@@ -16,10 +16,10 @@ use crate::host::host;
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
-struct Slots(Vec<std::sync::atomic::AtomicU64>);
+pub(super) struct Slots(Vec<std::sync::atomic::AtomicU64>);
 
 impl Slots {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         let mut bits = Vec::new();
         bits.resize_with(count.div_ceil(64), Default::default);
         Slots(bits)
@@ -28,6 +28,18 @@ impl Slots {
     fn put(&self, slot: u32) {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn put_range(&self, first: u32, last: u32) {
+        use std::sync::atomic::Ordering::Release;
+        let start = first as usize / 64;
+        let end = last as usize / 64;
+        for (offset, word) in self.0[start..=end].iter().enumerate() {
+            let n = start + offset;
+            let low = if n == start { u64::MAX << (first % 64) } else { u64::MAX };
+            let high = if n == end { u64::MAX >> (63 - last % 64) } else { u64::MAX };
+            word.fetch_or(low & high, Release);
         }
     }
 
@@ -69,7 +81,7 @@ impl Slots {
     }
 
     /// All of them, and none is left.
-    fn take(&self) -> Vec<u32> {
+    pub(super) fn take(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
@@ -79,6 +91,17 @@ impl Slots {
         }
         out
     }
+}
+
+#[cfg(test)]
+#[test]
+fn slot_ranges_preserve_word_boundaries_and_coalesce_rewrites() {
+    let slots = Slots::new(131);
+    slots.put_range(62, 66);
+    slots.put_range(64, 67);
+    slots.put_range(130, 130);
+    assert_eq!(slots.take(), [62, 63, 64, 65, 66, 67, 130]);
+    assert!(slots.take().is_empty());
 }
 
 /// The record each slot of a heap was last made from, and a lock for every
