@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod slab;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1409,6 +1410,7 @@ impl Views {
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
+        slab::set_shape(at, shape);
         self.shape_index.insert(shape, at);
         Some(at)
     }
@@ -1416,13 +1418,7 @@ impl Views {
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        Some(placed_view(self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?, payload))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1440,11 +1436,14 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        slab::set(i, &view, self.list[i as usize].1);
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.list.len() as u32 - 1;
+                        slab::set(i, &view, 1);
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1875,6 +1874,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        slab::set_generation(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1886,13 +1886,59 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            // Without the lock where it can tell ([`slab`]).
+            if slab::on()
+                && let Some(found) = slab::get(i, generation)
+            {
+                return found;
+            }
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            if slab::on() {
+                let payload = payload(i, generation);
+                if let Some(shape) = slab::shape((payload >> PLACED_ADDRESS_BITS) as u32) {
+                    return Some(placed_view(shape, payload));
+                }
+            }
+            views_read().placed_of(i, generation)
+        }
         _ => None,
+    }
+}
+
+/// The view of placed memory of `shape` at the address in `payload`.
+fn placed_view(&(unordered, resource, rest): &Shape, payload: u64) -> View {
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// Whether the record `words` still names the view it named when written:
+/// a table entry's view is released for good when the title releases its
+/// resource (its generation moves on); views named whole in their records
+/// are never released. Without a lock where [`slab`] can tell.
+pub(crate) fn record_alive([tag, i, generation]: [u32; 3]) -> bool {
+    if tag != VIEW_TAG {
+        return false;
+    }
+    match generation >> KIND_SHIFT {
+        0 => {
+            if slab::on()
+                && let Some(alive) = slab::alive(i, generation)
+            {
+                return alive;
+            }
+            views_read().list.get(i as usize).is_some_and(|&(_, current)| current == generation)
+        }
+        CONSTANT | PLACED => true,
+        _ => false,
     }
 }
 

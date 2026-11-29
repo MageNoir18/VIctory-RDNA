@@ -4266,6 +4266,11 @@ impl State {
             mark_table(&mut sample, TablePhase::Lookup);
             if let Some(known) = known {
                 let first = known.first;
+                // Views were released since it was made ready: still ready
+                // if none of its own was ([`tables_kept`]).
+                if known.revision != revision && tables_kept() && n <= 256 && table_alive(table, n) {
+                    known.revision = revision;
+                }
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 if once
@@ -5354,7 +5359,13 @@ struct SharedTable {
 
 impl SharedTable {
     fn matches(&self, table: u64, revision: u64) -> bool {
-        self.revision == revision && self.slots.iter().enumerate().all(|(i, slot)| {
+        // Made before views were released: still good if none of its own
+        // was ([`tables_kept`]).
+        let same = self.revision == revision;
+        if !same && !tables_kept() {
+            return false;
+        }
+        self.slots.iter().enumerate().all(|(i, slot)| {
             crate::descriptor::record_at(table + i as u64 * 32) == slot.record
                 && match slot.backing {
                     SharedBacking::Null => true,
@@ -5365,7 +5376,8 @@ impl SharedTable {
                         })
                     }
                 }
-        }) && revision == crate::descriptor::view_revision()
+                && (same || slot.record.is_none_or(crate::descriptor::record_alive))
+        }) && (!same || revision == crate::descriptor::view_revision())
     }
 }
 
@@ -5395,6 +5407,23 @@ fn shared_tables<T>(key: SharedKey, visit: impl FnOnce(&mut SharedTables) -> T) 
         *old = frame;
     }
     visit(tables)
+}
+
+/// Whether a descriptor table snapshot made ready (or shared) before some
+/// view was released is kept when none of its own records' views was
+/// (`VICTORY_TABLES_KEEP=0`: any release makes every one ready again, and
+/// shares none, as before). While the world streams, the title releases
+/// resources all through the frame, and every recording thread's tables
+/// were made ready again, or made again, after each.
+fn tables_kept() -> bool {
+    crate::toggled!("VICTORY_TABLES_KEEP")
+}
+
+/// Whether the `n` records of the table at `table` all still name the views
+/// they named ([`crate::descriptor::record_alive`]); slots that hold no view
+/// have none to lose.
+fn table_alive(table: u64, n: u32) -> bool {
+    (0..u64::from(n)).all(|k| crate::descriptor::record_at(table + k * 32).is_none_or(crate::descriptor::record_alive))
 }
 
 fn share_tables() -> bool {
@@ -5915,7 +5944,9 @@ mod tests {
         });
         let weak = std::sync::Arc::downgrade(&shared);
         assert!(shared.matches(heap.start, revision));
-        assert!(!shared.matches(heap.start, revision.wrapping_add(1)));
+        // Views released since: a table whose slots hold none of them is
+        // still good (`VICTORY_TABLES_KEEP`; off: none is).
+        assert_eq!(shared.matches(heap.start, revision.wrapping_add(1)), super::tables_kept());
         let first_list = FreshTable::new(first, Some(shared));
         let second_list = FreshTable::new(first, weak.upgrade());
         drop(first_list);
