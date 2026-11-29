@@ -3229,6 +3229,12 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    #[inline]
+    pub(crate) fn covers(&self, address: u64, len: u64) -> bool {
+        address >= self.start
+            && address.checked_add(len.max(1)).is_some_and(|end| end <= self.start + self.len)
+    }
+
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
@@ -5204,6 +5210,11 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 
 /// Changes that can invalidate an address lookup, published under the write lock.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn generation() -> u64 {
+    BUFFERS_CHANGED.load(Ordering::Acquire)
+}
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;

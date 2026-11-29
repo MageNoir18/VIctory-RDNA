@@ -23,6 +23,7 @@ mod lightprobe;
 mod texlate;
 #[cfg(windows)]
 mod texstore;
+mod title_wait;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

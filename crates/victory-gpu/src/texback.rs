@@ -20,7 +20,7 @@
 //! before, as it would before the console's GPU has run.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -66,12 +66,49 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
+
+/// Pooled D3D12 READBACK buffers (capacity, resource) reused across frames so
+/// `record` does not call `CreateCommittedResource` + `Release` on every water
+/// texture readback.
+const POOL_MAX: usize = 64;
+struct PooledReadback(u64, ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; buffers are only returned to the
+// pool after the GPU fence for their flight has completed and `land` has unmapped them.
+unsafe impl Send for PooledReadback {}
+static READBACK_POOL: Mutex<Vec<PooledReadback>> = Mutex::new(Vec::new());
+
+fn acquire_readback(host: &crate::host::Host, total: u64) -> Option<(u64, ID3D12Resource)> {
+    let min_cap = total.max(1);
+    let max_cap = min_cap.saturating_mul(2).max(256 << 10);
+    {
+        let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(usize, u64)> = None;
+        for (i, entry) in pool.iter().enumerate() {
+            if entry.0 >= min_cap && entry.0 <= max_cap && best.is_none_or(|(_, cap)| entry.0 < cap) {
+                best = Some((i, entry.0));
+            }
+        }
+        if let Some((idx, _)) = best {
+            let entry = pool.swap_remove(idx);
+            return Some((entry.0, entry.1));
+        }
+    }
+    let buffer = host.read_back_buffer(min_cap)?;
+    Some((min_cap, buffer))
+}
+
+fn return_readback(cap: u64, buffer: ID3D12Resource) {
+    let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < POOL_MAX {
+        pool.push(PooledReadback(cap, buffer));
+    }
+}
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -82,7 +119,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -126,7 +163,8 @@ impl Target {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
+    capacity: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -137,6 +175,21 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+
+    /// Returns the readback buffer to the pool once its flight's GPU fence
+    /// has completed and `land` has finished reading it.
+    pub(crate) fn recycle(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            return_readback(self.capacity, buffer);
+        }
+    }
+}
+
+/// Returns a slice of completed readback buffers to the pool.
+pub(crate) fn recycle_many(backs: &mut [Back]) {
+    for back in backs {
+        back.recycle();
     }
 }
 
@@ -177,7 +230,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (capacity, buffer) = acquire_readback(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +247,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer: Some(buffer), capacity, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -204,6 +257,9 @@ pub(crate) fn land(back: &Back) {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let Some(buffer) = back.buffer.as_ref() else {
+        return;
+    };
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -223,7 +279,7 @@ pub(crate) fn land(back: &Back) {
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer, written by the list that has run.
         unsafe {
-            if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
                 return;
             }
         }
@@ -238,13 +294,13 @@ pub(crate) fn land(back: &Back) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
                 // SAFETY: mapped above.
-                unsafe { back.buffer.Unmap(0, None) };
+                unsafe { buffer.Unmap(0, None) };
                 return;
             }
         }
         // SAFETY: mapped above.
-        unsafe { back.buffer.Unmap(0, None) };
-        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { buffer.Unmap(0, None) };
+        let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
         if !back.ticket.valid.load(Ordering::Acquire) {
             let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
             if skipped.is_power_of_two() {

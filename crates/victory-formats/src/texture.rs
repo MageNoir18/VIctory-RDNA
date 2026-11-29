@@ -743,6 +743,9 @@ impl Layout {
                 } else {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
                     match chunk_size {
+                        Some(4) if tiled_row.is_multiple_of(4) => {
+                            copy_runs::<4, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
                         Some(8) if tiled_row.is_multiple_of(8) => {
                             copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
                         }

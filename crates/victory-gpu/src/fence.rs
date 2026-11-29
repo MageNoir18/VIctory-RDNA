@@ -35,8 +35,8 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs (handles as integers, plus optional wait start for profiling).
+    waiters: Mutex<Vec<(u64, usize, Option<std::time::Instant>)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -87,6 +87,7 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
+    crate::title_wait::count(crate::title_wait::Bucket::FencePoll);
     let value = completed(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
@@ -109,6 +110,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         #[cfg(windows)]
         if crate::host::late() {
+            let _prof = crate::title_wait::scope(crate::title_wait::Bucket::FenceSettleWait);
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
@@ -123,7 +125,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, crate::title_wait::now()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -133,9 +135,15 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
+            if let Some(since) = since {
+                crate::title_wait::record(
+                    crate::title_wait::Bucket::FenceEventLatency,
+                    since.elapsed().as_nanos() as u64,
+                );
+            }
             set_event(event);
         }
         !reached

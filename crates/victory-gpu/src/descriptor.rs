@@ -1605,6 +1605,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
@@ -1618,6 +1619,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1629,6 +1631,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -1642,6 +1645,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
     }
@@ -1653,6 +1657,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(true, resource, desc));
     }
@@ -1674,6 +1679,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
@@ -1709,6 +1715,7 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::DescriptorSync);
     let Some(step) = increment(kind) else {
         return;
     };

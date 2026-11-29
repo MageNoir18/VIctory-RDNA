@@ -245,6 +245,25 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`fast_legacy_mul`].
+    pub(crate) static FAST_LEGACY_MUL_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Opt-in (`VICTORY_FAST_LEGACY_MUL=1`; off by default): emit plain IEEE
+/// `fmul` / `FMad` for `v_mul_legacy_f32`, `v_mad_legacy_f32`, and
+/// `v_mac_legacy_f32` instead of `fcmp + select` zero-handling emulation.
+/// Part of the translation: the shader cache keys on the switch.
+pub fn fast_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FAST_LEGACY_MUL_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FAST_LEGACY_MUL").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code

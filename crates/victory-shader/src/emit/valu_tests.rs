@@ -2252,3 +2252,41 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
 }
+
+#[test]
+fn fast_legacy_mul_skips_select() {
+    let (a, b, c) = (vgpr(0), vgpr(1), vgpr(2));
+    // v_mul_legacy_f32 v0, v0, v1; v_mad_legacy_f32 v0, v0, v1, v2; v_mac_legacy_f32 v0, v1, v2
+    let cases: [(&str, Vec<u32>); 3] = [
+        ("v_mul_legacy_f32", vop3(0x107, 0, a, b, 0).to_vec()),
+        ("v_mad_legacy_f32", vop3(0x140, 0, a, b, c).to_vec()),
+        ("v_mac_legacy_f32", vop3(0x106, 0, b, c, 0).to_vec()),
+    ];
+    for (name, body) in cases {
+        super::FAST_LEGACY_MUL_HERE.set(Some(false));
+        let slow = build_valu_cs(&body);
+        super::FAST_LEGACY_MUL_HERE.set(Some(true));
+        let fast = build_valu_cs(&body);
+        super::FAST_LEGACY_MUL_HERE.set(None);
+        assert_ne!(slow.dxil, fast.dxil, "{name}: fast_legacy_mul had no effect");
+        #[cfg(windows)]
+        {
+            let tmp = std::env::temp_dir();
+            let p_slow = tmp.join(format!("victory_test_{name}_slow.dxil"));
+            let p_fast = tmp.join(format!("victory_test_{name}_fast.dxil"));
+            let _ = std::fs::write(&p_slow, &slow.dxil);
+            let _ = std::fs::write(&p_fast, &fast.dxil);
+            if let (Ok(ll_slow), Ok(ll_fast)) = (
+                super::disassemble_dxil(&p_slow),
+                super::disassemble_dxil(&p_fast),
+            ) {
+                let s_slow = super::dxil_stats(&ll_slow);
+                let s_fast = super::dxil_stats(&ll_fast);
+                assert!(s_slow.contains("select 1\n"), "{name} slow stats:\n{s_slow}");
+                assert!(s_fast.contains("select 0\n"), "{name} fast stats:\n{s_fast}");
+            }
+            let _ = std::fs::remove_file(&p_slow);
+            let _ = std::fs::remove_file(&p_fast);
+        }
+    }
+}

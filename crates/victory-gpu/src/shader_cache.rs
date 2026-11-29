@@ -139,6 +139,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Opt-in `VICTORY_FAST_LEGACY_MUL=1`: plain IEEE fmul/fma for legacy
+        // multiply/mad/mac. Only when on, so default cached translations keep
+        // their key.
+        if victory_shader::emit::fast_legacy_mul() {
+            bytes.extend_from_slice(b"VICTORY_FAST_LEGACY_MUL=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

@@ -59,6 +59,11 @@ struct TableBindings {
     roots: [u64; 4],
     entries: Vec<Option<TableBinding>>,
     snapshots: [u64; 4],
+    direct_valid: bool,
+    direct_epoch: u64,
+    direct_revision: u64,
+    direct_depth: usize,
+    direct_hit_depth: bool,
 }
 
 fn table_bit(group: usize) -> (usize, u64) {
@@ -687,6 +692,19 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     /// Root constant blocks last written into each host binding domain.
     host_constants: [[HostConstants; 4]; 2],
+    /// Root views/tables last bound into each host binding domain: (tag, value, epoch).
+    host_root_views: [[(u8, u64, u64); 32]; 2],
+    /// Vertex/index/target binding caches on the host list (cleared on state/epoch changes).
+    host_vb_mask: u32,
+    host_vb_valid: bool,
+    host_vb_epoch: u64,
+    host_ib_valid: bool,
+    host_ib_epoch: u64,
+    host_targets_valid: bool,
+    host_targets_epoch: u64,
+    host_targets_depth_read: bool,
+    /// Last indirect arguments buffer shadow resolved in this list: (buffers generation, shadow).
+    last_indirect_args: Option<(u64, std::sync::Arc<crate::shadow::Shadow>)>,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -735,6 +753,7 @@ impl State {
             self.fresh_tables.clear();
             self.root_srv_slots.clear();
             self.root_uav_slots.clear();
+            self.last_indirect_args = None;
         }
     }
 
@@ -748,6 +767,7 @@ impl State {
         if !self.mark_tables_done() {
             return;
         }
+        self.last_indirect_args = None;
         slots.append(&mut self.dynamic);
         if !self.fresh_tables.is_empty() || !self.root_srv_slots.is_empty() || !self.root_uav_slots.is_empty() {
             release.push((
@@ -1485,6 +1505,7 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.host_root_views = [[(0, 0, u64::MAX); 32]; 2];
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
     }
@@ -1541,6 +1562,7 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.host_vb_valid = false;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
@@ -1549,12 +1571,14 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        self.host_vb_valid = false;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             *slot = VertexView::default();
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        self.host_ib_valid = false;
         self.index = view.copied().unwrap_or_default();
     }
 
@@ -1564,6 +1588,7 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.host_targets_valid = false;
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -1928,8 +1953,9 @@ impl State {
             return false;
         }
         let l = &list.list;
+        let epoch = list.epoch();
         // Vertex buffers the input layout reads.
-        if p.slots != 0 {
+        if p.slots != 0 && !(self.host_vb_valid && self.host_vb_mask == p.slots && self.host_vb_epoch == epoch) {
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let count = (u32::BITS - p.slots.leading_zeros()) as usize;
             let mut slots = p.slots;
@@ -1952,8 +1978,11 @@ impl State {
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+            self.host_vb_valid = true;
+            self.host_vb_mask = p.slots;
+            self.host_vb_epoch = epoch;
         }
-        if indexed {
+        if indexed && !(self.host_ib_valid && self.host_ib_epoch == epoch) {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
@@ -1966,31 +1995,44 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.host_ib_valid = true;
+            self.host_ib_epoch = epoch;
         }
         mark_bind(&mut sample, BindPhase::Inputs);
-        const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
-                let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
-                    DEPTH_READ | SHADER_RESOURCE
+        let depth_read = self.depth != 0 && self.depth_state == DEPTH_READ && {
+            let (tested, read) = TESTED_DEPTH.get();
+            read && tested == self.depth
+        };
+        if !(self.host_targets_valid
+            && self.host_targets_epoch == epoch
+            && self.host_targets_depth_read == depth_read)
+        {
+            const RENDER_TARGET: u32 = 0x4;
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                // A view that writes neither plane keeps the texture readable:
+                // the depth read state, together with the shader read states
+                // if this draw's shaders read the same texture (the write state
+                // put it out of the state those views need, and a move to it
+                // and back for every such draw).
+                let state = if self.depth_state == DEPTH_READ {
+                    if depth_read {
+                        DEPTH_READ | SHADER_RESOURCE
+                    } else {
+                        DEPTH_READ
+                    }
                 } else {
-                    DEPTH_READ
-                }
-            } else {
-                DEPTH_WRITE
-            };
-            crate::list::ensure_state(list, self.depth as This, state);
+                    DEPTH_WRITE
+                };
+                crate::list::ensure_state(list, self.depth as This, state);
+            }
+            self.host_targets_valid = true;
+            self.host_targets_epoch = list.epoch();
+            self.host_targets_depth_read = depth_read;
         }
         mark_bind(&mut sample, BindPhase::Targets);
         true
@@ -2075,6 +2117,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            self.host_root_views = [[(0, 0, u64::MAX); 32]; 2];
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2096,6 +2139,7 @@ impl State {
                 }
             }
             self.host_roots[domain] = root;
+            self.host_root_views[domain] = [(0, 0, u64::MAX); 32];
             for block in &mut self.host_constants[domain] {
                 block.len = 0;
             }
@@ -2197,11 +2241,16 @@ impl State {
                 }
             }
             mark_bind(&mut sample, BindPhase::Constants);
+            let view_epoch = list.epoch();
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    let p_idx = param as usize;
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
+                            if p_idx < 32 && self.host_root_views[domain][p_idx] == (1, m.directory, 0) {
+                                continue;
+                            }
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -2210,6 +2259,9 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
+                            }
+                            if p_idx < 32 {
+                                self.host_root_views[domain][p_idx] = (1, m.directory, 0);
                             }
                         }
                         continue;
@@ -2220,13 +2272,21 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if p_idx < 32 && self.host_root_views[domain][p_idx] == (2, gpu, 0) {
+                                    continue;
                                 }
-                            },
+                                unsafe {
+                                    if compute {
+                                        l.SetComputeRootShaderResourceView(param, gpu);
+                                    } else {
+                                        l.SetGraphicsRootShaderResourceView(param, gpu);
+                                    }
+                                }
+                                if p_idx < 32 {
+                                    self.host_root_views[domain][p_idx] = (2, gpu, 0);
+                                }
+                            }
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -2236,8 +2296,16 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
-                            return false;
+                        if tabled {
+                            if p_idx < 32 && self.host_root_views[domain][p_idx] == (3, 0, view_epoch) {
+                                continue;
+                            }
+                            if !self.root_srv_table(list, None, param, compute, false) {
+                                return false;
+                            }
+                            if p_idx < 32 {
+                                self.host_root_views[domain][p_idx] = (3, 0, view_epoch);
+                            }
                         }
                         continue;
                     };
@@ -2248,9 +2316,21 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
+                        let key = address | (u64::from(biased) << 63);
+                        if p_idx < 32 && self.host_root_views[domain][p_idx] == (3, key, view_epoch) {
+                            continue;
+                        }
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
                             return false;
                         }
+                        if p_idx < 32 {
+                            self.host_root_views[domain][p_idx] = (3, key, view_epoch);
+                        }
+                        continue;
+                    }
+                    let tag = if srv { 4 } else { 5 };
+                    let key = address | (u64::from(biased) << 63);
+                    if p_idx < 32 && self.host_root_views[domain][p_idx] == (tag, key, view_epoch) {
                         continue;
                     }
                     let Some(mut gpu) = root_view(list, address, srv) else {
@@ -2274,12 +2354,19 @@ impl State {
                             (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
                         }
                     }
+                    if p_idx < 32 {
+                        self.host_root_views[domain][p_idx] = (tag, key, view_epoch);
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                let p_idx = param as usize;
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
+                        if p_idx < 32 && self.host_root_views[domain][p_idx] == (6, m.faults, 0) {
+                            continue;
+                        }
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -2289,8 +2376,14 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
                             }
                         }
+                        if p_idx < 32 {
+                            self.host_root_views[domain][p_idx] = (6, m.faults, 0);
+                        }
                     }
                     continue;
+                }
+                if p_idx < 32 {
+                    self.host_root_views[domain][p_idx] = (0, 0, u64::MAX);
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
@@ -3974,12 +4067,45 @@ impl State {
         let stage = usize::from(compute);
         let current = &self.table_bindings[stage][0];
         if current.plan == plan.id && current.snapshots == [0; 4] {
-            // The table already binds the title heap. Visit its declarations
-            // for mirroring and resource tracking without moving bindings
-            // out of the cache or entering the snapshot path.
-            for (g, entry) in &plan.direct {
-                if let Some(binding) = self.table_bindings[stage][0].entries[*g] {
-                    self.table_entry(list, entry, binding);
+            let can_cache = ready_once() && plan.uavs == [0; 4];
+            if can_cache {
+                let epoch = list.epoch();
+                let revision = crate::descriptor::view_revision();
+                let depth = TESTED_DEPTH.get().0;
+                if current.direct_valid
+                    && current.direct_epoch == epoch
+                    && current.direct_revision == revision
+                    && current.direct_depth == depth
+                {
+                    if current.direct_hit_depth {
+                        TESTED_DEPTH.set((depth, true));
+                    }
+                    mark_table(&mut sample, TablePhase::Direct);
+                    return Few::default();
+                }
+                let depth_before = TESTED_DEPTH.get();
+                TESTED_DEPTH.set((depth_before.0, false));
+                for (g, entry) in &plan.direct {
+                    if let Some(binding) = self.table_bindings[stage][0].entries[*g] {
+                        self.table_entry(list, entry, binding);
+                    }
+                }
+                let hit_depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((depth_before.0, depth_before.1 || hit_depth));
+                let cur = &mut self.table_bindings[stage][0];
+                cur.direct_valid = true;
+                cur.direct_epoch = list.epoch();
+                cur.direct_revision = revision;
+                cur.direct_depth = depth;
+                cur.direct_hit_depth = hit_depth;
+            } else {
+                // The table already binds the title heap. Visit its declarations
+                // for mirroring and resource tracking without moving bindings
+                // out of the cache or entering the snapshot path.
+                for (g, entry) in &plan.direct {
+                    if let Some(binding) = self.table_bindings[stage][0].entries[*g] {
+                        self.table_entry(list, entry, binding);
+                    }
                 }
             }
             mark_table(&mut sample, TablePhase::Direct);
@@ -3993,6 +4119,7 @@ impl State {
         let mut bindings = std::mem::take(&mut cache[0]);
         if bindings.plan != plan.id {
             bindings.plan = plan.id;
+            bindings.direct_valid = false;
             bindings.roots = [0; 4];
             bindings.entries.clear();
             bindings.snapshots = [0; 4];
@@ -4637,6 +4764,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), sources)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.host_root_views[1] = [(0, 0, u64::MAX); 32];
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at, true))
@@ -4709,9 +4837,17 @@ impl State {
         }
         let mut sample = IndirectSample::start();
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find_indirect(arguments, len) else {
-            why("arguments outside title buffers");
-            return false;
+        let buf_gen = crate::shadow::generation();
+        let cached_args = self.last_indirect_args.take().filter(|(g, s)| *g == buf_gen && s.covers(arguments, len));
+        let args = match cached_args {
+            Some((_, s)) => s,
+            None => {
+                let Some(s) = crate::shadow::find_indirect(arguments, len) else {
+                    why("arguments outside title buffers");
+                    return false;
+                };
+                s
+            }
         };
         let counter = match count {
             Some(at) => match crate::shadow::find_indirect(at, 4) {
@@ -4836,11 +4972,13 @@ impl State {
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
+                    self.last_indirect_args = Some((buf_gen, args));
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.host_root_views[1] = [(0, 0, u64::MAX); 32];
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -4853,6 +4991,7 @@ impl State {
                 (bounded, 0, 3)
             }
         };
+        self.last_indirect_args = Some((buf_gen, args));
         if let Some(sample) = &mut sample {
             sample.mark(2);
         }

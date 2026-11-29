@@ -536,6 +536,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
     if inner.scheduled {
+        let _prof = crate::title_wait::scope(crate::title_wait::Bucket::ThinExternalWait);
         inner.waiting_for_back = true;
         inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
         inner.waiting_for_back = false;

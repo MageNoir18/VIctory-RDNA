@@ -815,6 +815,7 @@ pub(super) fn drain() {
     if OURS.get() {
         return;
     }
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::SubmitDrainWait);
     let began = Instant::now();
     LANE.drain();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -849,6 +850,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
 /// Waits for room in the line, with `queued` submissions in it.
 fn room(queued: u64) {
     if queued > runs_most() as u64 {
+        let _prof = crate::title_wait::scope(crate::title_wait::Bucket::SubmitRoomWait);
         let began = Instant::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
@@ -919,6 +921,7 @@ pub(super) fn present(
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    let _prof = crate::title_wait::scope(crate::title_wait::Bucket::PresentWait);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());

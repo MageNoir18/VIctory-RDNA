@@ -4085,9 +4085,10 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    let deferred = list.deferred();
+    let mut deferred = list.deferred();
     let texture_backs: Vec<&crate::texback::Back> = deferred.texture_backs.iter().collect();
     crate::texback::land_many(&texture_backs);
+    crate::texback::recycle_many(&mut deferred.texture_backs);
     drop(deferred);
     read_backs_buffers(list);
 }
@@ -5192,24 +5193,45 @@ impl Host {
         let mut release = release::Batch::default();
         let mut slots = Vec::new();
         let mut telling = std::time::Instant::now();
-        for item in items {
-            telling = match item {
-                Late::Run(mut flight) => {
+        // Batch consecutive `Late::Run` flights up to the next `Write`/`Signal`
+        // so duplicate texture readbacks across flights are deduplicated and
+        // distinct textures tile in parallel before signalling the title.
+        let mut idx = 0;
+        let mut items = items.into_iter().map(Some).collect::<Vec<_>>();
+        while idx < items.len() {
+            if matches!(items[idx], Some(Late::Run(_))) {
+                let start = idx;
+                while idx < items.len() && matches!(items[idx], Some(Late::Run(_))) {
+                    idx += 1;
+                }
+                {
+                    let mut guards = Vec::new();
+                    for slot in &items[start..idx] {
+                        if let Some(Late::Run(flight)) = slot {
+                            for &i in &flight.order {
+                                guards.push(flight.lists[i].host().deferred());
+                            }
+                        }
+                    }
+                    let texture_backs: Vec<&crate::texback::Back> =
+                        guards.iter().flat_map(|g| g.texture_backs.iter()).collect();
+                    crate::texback::land_many(&texture_backs);
+                    for g in &mut guards {
+                        crate::texback::recycle_many(&mut g.texture_backs);
+                    }
+                }
+                let buffers = crate::land::spent(crate::land::stat::TEXTURE_READBACKS, telling);
+                let mut cur = buffers;
+                for slot in &mut items[start..idx] {
+                    let Some(Late::Run(mut flight)) = slot.take() else { continue };
                     last = flight.number;
                     self.collect_shader_profile(
                         flight.fence, flight.number, flight.order.iter().map(|&i| flight.lists[i].host()),
                     );
-                    {
-                        let guards: Vec<_> = flight.lists.iter().map(|l| l.host().deferred()).collect();
-                        let texture_backs: Vec<&crate::texback::Back> =
-                            flight.order.iter().flat_map(|&i| guards[i].texture_backs.iter()).collect();
-                        crate::texback::land_many(&texture_backs);
-                    }
-                    let buffers = crate::land::spent(crate::land::stat::TEXTURE_READBACKS, telling);
                     for &i in &flight.order {
                         read_backs_buffers(flight.lists[i].host());
                     }
-                    let cleanup = crate::land::spent(crate::land::stat::BUFFER_READBACKS, buffers);
+                    let cleanup = crate::land::spent(crate::land::stat::BUFFER_READBACKS, cur);
                     if let Some(card) = flight.card {
                         self.card_done(card, Some(&mut release));
                     }
@@ -5225,11 +5247,17 @@ impl Host {
                     if !flight.back.is_empty() {
                         release.push(flight.back);
                     }
-                    let finished = crate::land::spent(crate::land::stat::TABLES, tables);
+                    cur = crate::land::spent(crate::land::stat::TABLES, tables);
                     landed.push((flight.lists, flight.order));
-                    crate::land::count(crate::land::stat::READ_BACKS, (finished - telling).as_micros() as u64);
-                    finished
                 }
+                crate::land::count(crate::land::stat::READ_BACKS, (cur - telling).as_micros() as u64);
+                telling = cur;
+                continue;
+            }
+            let item = items[idx].take().unwrap();
+            idx += 1;
+            telling = match item {
+                Late::Run(_) => unreachable!(),
                 Late::Write(at, what, bytes) => {
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
@@ -5693,10 +5721,13 @@ impl Host {
                             flight.fence, flight.number, flight.order.iter().map(|&i| flight.lists[i].host()),
                         );
                         {
-                            let guards: Vec<_> = flight.lists.iter().map(|l| l.host().deferred()).collect();
+                            let mut guards: Vec<_> = flight.lists.iter().map(|l| l.host().deferred()).collect();
                             let texture_backs: Vec<&crate::texback::Back> =
                                 flight.order.iter().flat_map(|&i| guards[i].texture_backs.iter()).collect();
                             crate::texback::land_many(&texture_backs);
+                            for g in &mut guards {
+                                crate::texback::recycle_many(&mut g.texture_backs);
+                            }
                         }
                         for &i in &flight.order {
                             read_backs_buffers(flight.lists[i].host());
@@ -9945,6 +9976,7 @@ impl Meter {
             send::log_rebar();
             crate::draw::indirect_profile_line(frames);
             card_clock_line(frames, ms);
+            crate::title_wait::line(frames);
             upq::line(frames);
             rec::line(frames);
             spans::line(frames);
