@@ -51,7 +51,7 @@ pub(crate) fn available(device: &ID3D12Device) -> bool {
         .is_ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Kind {
     Global,
     Texture,
@@ -60,7 +60,7 @@ pub(super) enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Descriptor {
+pub(crate) struct Descriptor {
     pub(super) kind: Kind,
     pub(super) masks: GlobalBarrier,
     /// Guest byte range, resolved from the guest object while it is live.
@@ -78,6 +78,16 @@ impl Descriptor {
             address: 0,
             len: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compute_uav_test_barrier() -> Self {
+        Self::global(Kind::Global, GlobalBarrier {
+            sync_before: COMPUTE,
+            sync_after: COMPUTE,
+            access_before: UAV,
+            access_after: UAV,
+        })
     }
 
     pub(super) fn words(self) -> [u64; 5] {
@@ -132,7 +142,7 @@ impl BufferBarrier {
 
 fn union_access(a: u32, b: u32) -> u32 {
     match (a, b) {
-        // COMMON covers all accesses and sanitization widens its sync to ALL.
+        // COMMON covers all accesses compatible with the resulting scope.
         (0, _) | (_, 0) => 0,
         (NO_ACCESS, _) => b,
         (_, NO_ACCESS) => a,
@@ -285,7 +295,27 @@ const ACCESS_SYNC: [u32; 17] = [
     PIXEL | SHADING | DRAW,                                                   // shading-rate source
 ];
 
-fn sanitize_side(sync: u32, access: u32) -> (u32, u32) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Fallback {
+    UnknownGroup,
+    UnsupportedSync,
+    UnsupportedAccess,
+    IncompatibleScope,
+    GlobalDepthWrite,
+    GlobalCommonBefore,
+    ConsecutiveBuffer,
+}
+
+fn compatible_access(sync: u32, allowed: u32) -> u32 {
+    ACCESS_SYNC
+        .iter()
+        .enumerate()
+        .filter(|&(_, stages)| sync & stages != 0)
+        .fold(0, |access, (bit, _)| access | (1 << bit))
+        & allowed
+}
+
+fn sanitize(sync: u32, access: u32, allowed: u32) -> ((u32, u32), Option<Fallback>) {
     let mut known_access = access & DIRECT_ACCESS;
     let unknown_access = access != known_access;
     if known_access & !NO_ACCESS != 0 {
@@ -293,34 +323,52 @@ fn sanitize_side(sync: u32, access: u32) -> (u32, u32) {
     } else if unknown_access {
         known_access = 0; // COMMON covers access with no PC equivalent.
     }
-    // COMMON is a wildcard for memory accesses. Match it with ALL, including
-    // when filtering guest bits left no supported access.
-    if unknown_access || known_access == 0 || sync & !DIRECT_SYNC != 0 || sync & ALL != 0 {
-        return (ALL, known_access);
+    if sync & ALL != 0 {
+        return ((ALL, known_access), None);
+    }
+    if unknown_access {
+        return ((ALL, known_access), Some(Fallback::UnsupportedAccess));
+    }
+    if sync & !DIRECT_SYNC != 0 {
+        return ((ALL, known_access), Some(Fallback::UnsupportedSync));
+    }
+    if known_access == 0 {
+        known_access = compatible_access(sync, allowed);
+        if known_access == 0 {
+            return ((ALL, 0), Some(Fallback::IncompatibleScope));
+        }
     }
     if known_access == NO_ACCESS {
         // Retain pure execution waits, including ALL, but CLEAR_UAV requires
         // a matching UAV access in the debug layer.
-        return (if sync & CLEAR_UAV == 0 { sync } else { ALL }, known_access);
+        return if sync & CLEAR_UAV == 0 {
+            ((sync, known_access), None)
+        } else {
+            ((ALL, known_access), Some(Fallback::IncompatibleScope))
+        };
     }
     let mut remaining = known_access;
     let mut compatible_sync = 0;
     while remaining != 0 {
         let bit = remaining.trailing_zeros() as usize;
         if sync & ACCESS_SYNC[bit] == 0 {
-            return (ALL, known_access);
+            return ((ALL, known_access), Some(Fallback::IncompatibleScope));
         }
         compatible_sync |= ACCESS_SYNC[bit];
         remaining &= remaining - 1;
     }
     // D3D12 validates both directions. A known stage can still be unrelated
     // to all accesses on this side of the barrier.
-    let sync = if sync & !compatible_sync == 0 {
-        sync
+    if sync & !compatible_sync == 0 {
+        ((sync, known_access), None)
     } else {
-        ALL
-    };
-    (sync, known_access)
+        ((ALL, known_access), Some(Fallback::IncompatibleScope))
+    }
+}
+
+#[cfg(test)]
+fn sanitize_side(sync: u32, access: u32) -> (u32, u32) {
+    sanitize(sync, access, DIRECT_ACCESS).0
 }
 
 impl GlobalBarrier {
@@ -331,15 +379,20 @@ impl GlobalBarrier {
         access_after: 0,
     };
 
+    #[cfg(test)]
     pub(super) fn sanitized(self) -> Self {
-        let (sync_before, access_before) = sanitize_side(self.sync_before, self.access_before);
-        let (sync_after, access_after) = sanitize_side(self.sync_after, self.access_after);
-        Self {
+        self.sanitize(DIRECT_ACCESS).0
+    }
+
+    fn sanitize(self, allowed: u32) -> (Self, [Option<Fallback>; 2]) {
+        let ((sync_before, access_before), before) = sanitize(self.sync_before, self.access_before, allowed);
+        let ((sync_after, access_after), after) = sanitize(self.sync_after, self.access_after, allowed);
+        (Self {
             sync_before,
             sync_after,
             access_before,
             access_after,
-        }
+        }, [before, after])
     }
 
     fn native(self) -> D3D12_GLOBAL_BARRIER {
@@ -355,15 +408,20 @@ impl GlobalBarrier {
     /// the runtime requires COMMON -> COMMON when AccessBefore is COMMON.
     /// The legacy state tracker performs the texture layout transition.
     fn for_global(self) -> Self {
+        self.global_fallback().map_or(self, |_| Self::ALL_MEMORY)
+    }
+
+    fn global_fallback(self) -> Option<Fallback> {
         const DEPTH_WRITE: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
         const DEPTH_ACCESS: u32 = DEPTH_WRITE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
-        if (self.access_before == 0 && self.access_after != 0)
-            || (self.access_before & DEPTH_WRITE != 0
-                && (self.access_after == 0 || self.access_after & !DEPTH_ACCESS != 0))
+        if self.access_before == 0 && self.access_after != 0 {
+            Some(Fallback::GlobalCommonBefore)
+        } else if self.access_before & DEPTH_WRITE != 0
+            && (self.access_after == 0 || self.access_after & !DEPTH_ACCESS != 0)
         {
-            Self::ALL_MEMORY
+            Some(Fallback::GlobalDepthWrite)
         } else {
-            self
+            None
         }
     }
 }
@@ -378,7 +436,7 @@ fn buffer_target(entry: Descriptor) -> Option<Arc<Shadow>> {
     }
 }
 
-fn buffer_access(guest: GlobalBarrier, masks: GlobalBarrier, resource: &ID3D12Resource) -> bool {
+fn buffer_access(resource: &ID3D12Resource) -> u32 {
     // These accesses require a texture, or a boundary that cannot be inferred
     // for a full shadow from a guest byte range. Preserve them globally.
     const TEXTURE_ONLY: u32 = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
@@ -387,45 +445,38 @@ fn buffer_access(guest: GlobalBarrier, masks: GlobalBarrier, resource: &ID3D12Re
         | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
         | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
         | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
-    const VIDEO: u32 = (D3D12_BARRIER_ACCESS_VIDEO_DECODE_READ.0
-        | D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE.0
-        | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_READ.0
-        | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE.0
-        | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_READ.0
-        | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE.0) as u32;
     const UPLOAD_ACCESS: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
         | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
         | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
         | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
         | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
         | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
-    let access = masks.access_before | masks.access_after;
-    if (guest.access_before | guest.access_after) & (TEXTURE_ONLY | VIDEO) != 0
-        || access & NO_ACCESS != 0
-    {
-        return false;
-    }
     // SAFETY: the shadow owns a live buffer.
     let desc = unsafe { resource.GetDesc() };
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-        || (access & UAV != 0 && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-        || (access & SRV != 0 && desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-        // Ordinary Victory shadows start in COMMON, not the legacy AS state.
-        || (access & (AS_READ | AS_WRITE) != 0
-            && !desc.Flags.contains(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE))
-    {
-        return false;
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return 0;
+    }
+    let mut allowed = DIRECT_ACCESS & !(TEXTURE_ONLY | NO_ACCESS);
+    if !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        allowed &= !UAV;
+    }
+    if desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) {
+        allowed &= !SRV;
+    }
+    // Ordinary Victory shadows start in COMMON, not the legacy AS state.
+    if !desc.Flags.contains(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) {
+        allowed &= !(AS_READ | AS_WRITE);
     }
     let mut heap = D3D12_HEAP_PROPERTIES::default();
     // SAFETY: the live resource writes its heap properties into `heap`.
     if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
-        return false;
+        return 0;
     }
     match heap.Type {
-        D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_CUSTOM => true,
-        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_GPU_UPLOAD => access & !UPLOAD_ACCESS == 0,
-        D3D12_HEAP_TYPE_READBACK => access & !COPY_DEST == 0,
-        _ => false,
+        D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_CUSTOM => allowed,
+        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_GPU_UPLOAD => allowed & UPLOAD_ACCESS,
+        D3D12_HEAP_TYPE_READBACK => allowed & COPY_DEST,
+        _ => 0,
     }
 }
 
@@ -466,53 +517,82 @@ impl CommandList {
             .emitted
     }
 
-    pub(super) fn record(&self, entries: impl FnOnce(&mut dyn FnMut(Descriptor))) {
+    pub(crate) fn record(&self, entries: impl FnOnce(&mut dyn FnMut(Descriptor))) {
+        self.record_with_compute(entries, None);
+    }
+
+    pub(crate) fn record_with_compute(
+        &self,
+        entries: impl FnOnce(&mut dyn FnMut(Descriptor)),
+        compute: Option<&ID3D12GraphicsCommandList7>,
+    ) -> bool {
         let mut recording = self.recording.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Batch::default();
         entries(&mut |entry| {
-            let mut masks = entry.masks.sanitized();
+            if entry.kind == Kind::Buffer {
+                if let Some(shadow) = buffer_target(entry) {
+                    let allowed = buffer_access(&shadow.buffer);
+                    let (mut masks, mut reasons) = entry.masks.sanitize(allowed);
+                    let unsupported_common = (masks.access_before == 0 && reasons[0].is_some())
+                        || (masks.access_after == 0 && reasons[1].is_some());
+                    if allowed != 0
+                        && (entry.masks.access_before | entry.masks.access_after) & !allowed == 0
+                        && !unsupported_common
+                    {
+                        let key = shadow.buffer.as_raw() as usize;
+                        let bound = recording.buffers.entry(key).or_insert_with(|| BoundBuffer {
+                            shadow,
+                            sync_after: 0,
+                        });
+                        // Guest subranges can resolve to the same whole PC buffer.
+                        let ((before, access), reason) =
+                            sanitize(masks.sync_before | bound.sync_after, masks.access_before, allowed);
+                        if before == ALL && masks.sync_before != ALL {
+                            reasons[0] = reason.or(Some(Fallback::ConsecutiveBuffer));
+                        }
+                        masks.sync_before = before;
+                        masks.access_before = access;
+                        bound.sync_after = masks.sync_after;
+                        batch.buffer(masks, &bound.shadow.buffer);
+                        batch.stats.buffer += 1;
+                        batch.fallback(entry, masks, reasons, None);
+                        return;
+                    }
+                }
+            }
+            let (masks, reasons) = entry.masks.sanitize(DIRECT_ACCESS);
             if masks.sync_before == 0 && masks.sync_after == 0 {
                 return; // Both sides are NONE/NO_ACCESS and there is no layout to change.
             }
-            let mut fallback = masks != entry.masks || entry.kind == Kind::Unknown;
-            if entry.kind == Kind::Buffer {
-                if let Some(shadow) = buffer_target(entry)
-                    && buffer_access(entry.masks, masks, &shadow.buffer)
-                {
-                    let key = shadow.buffer.as_raw() as usize;
-                    let bound = recording.buffers.entry(key).or_insert_with(|| BoundBuffer {
-                        shadow,
-                        sync_after: 0,
-                    });
-                    // Two guest subranges can become consecutive barriers on
-                    // the same PC buffer. Include the preceding SyncAfter.
-                    masks.sync_before =
-                        sanitize_side(masks.sync_before | bound.sync_after, masks.access_before).0;
-                    fallback |= masks.sync_before != entry.masks.sync_before;
-                    bound.sync_after = masks.sync_after;
-                    batch.buffer(masks, &bound.shadow.buffer);
-                    batch.stats.buffer += 1;
-                    batch.stats.fallback += u64::from(fallback);
-                    return;
-                }
-                fallback = true;
-            }
             let global = masks.for_global();
-            fallback |= global != masks;
             batch.global(global);
             if entry.kind == Kind::Texture {
                 batch.stats.texture += 1;
             } else {
                 batch.stats.global += 1;
             }
-            batch.stats.fallback += u64::from(fallback);
+            batch.fallback(entry, global, reasons, masks.global_fallback());
         });
+        let compatible = compute.is_some() && batch.compute_compatible();
         if !batch.groups.is_empty() {
             // SAFETY: an open direct list, with every named shadow held above.
             unsafe { batch.emit(&self.list) };
+            if compatible && let Some(compute) = compute {
+                // SAFETY: the same buffers are held, and the batch's masks
+                // were checked for the compute queue above.
+                unsafe { compute.Barrier(&batch.groups) };
+            }
             recording.emitted = true;
+            if !batch.fallbacks.is_empty() {
+                let mut totals = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+                let totals = totals.get_or_insert_with(HashMap::new);
+                for key in batch.fallbacks {
+                    *totals.entry(key).or_default() += 1;
+                }
+            }
             batch.stats.add();
         }
+        compatible
     }
 
     #[cfg(test)]
@@ -527,9 +607,51 @@ struct Batch {
     buffers: Vec<D3D12_BUFFER_BARRIER>,
     groups: Vec<D3D12_BARRIER_GROUP>,
     stats: Counts,
+    fallbacks: Vec<FallbackKey>,
 }
 
 impl Batch {
+    fn compute_compatible(&self) -> bool {
+        const SYNC: u32 = ALL | COMPUTE | RAYTRACING | COPY | SHADING | NON_PIXEL
+            | BUILD | COPY_AS | POSTBUILD | CLEAR_UAV | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+        const ACCESS: u32 = UAV | SRV | NO_ACCESS | AS_READ | AS_WRITE | COPY_DEST
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+        let compatible = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC,
+                          read: D3D12_BARRIER_ACCESS, write: D3D12_BARRIER_ACCESS| {
+            (before.0 | after.0) as u32 & !SYNC == 0
+                && (read.0 | write.0) as u32 & !ACCESS == 0
+        };
+        self.globals.iter().all(|b| compatible(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter))
+            && self.buffers.iter().all(|b| compatible(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter))
+    }
+
+    fn fallback(
+        &mut self,
+        entry: Descriptor,
+        output: GlobalBarrier,
+        reasons: [Option<Fallback>; 2],
+        global: Option<Fallback>,
+    ) {
+        let widened = |input, output| input & ALL == 0 && output == ALL;
+        let unknown = entry.kind == Kind::Unknown;
+        if unknown || widened(entry.masks.sync_before, output.sync_before)
+            || widened(entry.masks.sync_after, output.sync_after)
+        {
+            self.stats.fallback += 1;
+            self.fallbacks.push(FallbackKey {
+                kind: entry.kind,
+                masks: [
+                    entry.masks.sync_before, entry.masks.sync_after,
+                    entry.masks.access_before, entry.masks.access_after,
+                ],
+                reasons,
+                global: if unknown { Some(Fallback::UnknownGroup) } else { global },
+            });
+        }
+    }
+
     fn group(&mut self, kind: D3D12_BARRIER_TYPE) {
         if let Some(group) = self.groups.last_mut()
             && group.Type == kind
@@ -597,6 +719,16 @@ struct Counts {
 
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct FallbackKey {
+    kind: Kind,
+    masks: [u32; 4],
+    reasons: [Option<Fallback>; 2],
+    global: Option<Fallback>,
+}
+
+static FALLBACKS: Mutex<Option<HashMap<FallbackKey, u64>>> = Mutex::new(None);
+
 impl Counts {
     fn add(&self) {
         for (counter, value) in
@@ -627,6 +759,28 @@ pub(crate) fn line(frames: f64) {
             legacy_fallback = rate(legacy),
             "title enhanced barriers per frame"
         );
+    }
+    if fallback != 0 {
+        let mut ranked = {
+            let totals = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+            totals.iter().flat_map(|map| map.iter()).map(|(&key, &count)| (key, count)).collect::<Vec<_>>()
+        };
+        ranked.sort_unstable_by_key(|&(key, count)| (std::cmp::Reverse(count), key));
+        for (rank, (key, count)) in ranked.into_iter().take(5).enumerate() {
+            let [sync_before, sync_after, access_before, access_after] = key.masks;
+            let [before_reason, after_reason] = key.reasons;
+            tracing::info!(
+                rank = rank + 1,
+                run_count = count,
+                kind = ?key.kind,
+                sync_before = format_args!("{sync_before:#x}"),
+                sync_after = format_args!("{sync_after:#x}"),
+                access_before = format_args!("{access_before:#x}"),
+                access_after = format_args!("{access_after:#x}"),
+                ?before_reason, ?after_reason, global_reason = ?key.global,
+                "title enhanced barrier fallback"
+            );
+        }
     }
 }
 
@@ -920,7 +1074,7 @@ mod tests {
                 ((COPY, copy_src), (COMPUTE, SRV), !readback),
                 ((COPY, COPY_DEST), (COPY, copy_src), !upload && !readback),
                 ((COPY, COPY_DEST), (COPY, COPY_DEST), !upload),
-                ((COMPUTE, 0), (PIXEL, 0), true),
+                ((COMPUTE, 0), (PIXEL, 0), !readback),
                 ((COMPUTE, 0), (PIXEL, SRV), !readback),
                 ((COMPUTE, UAV), (PIXEL, 0), writable),
                 ((BUILD, AS_WRITE), (RAYTRACING, AS_READ), false),

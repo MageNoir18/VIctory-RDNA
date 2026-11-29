@@ -401,7 +401,7 @@ fn bench_indirect_draw_barriers() {
                 let records = window.min(DRAWS - first);
                 assert!(record_clamp_as(
                     clamp,
-                    &list,
+                    &crate::host::rec::Rec::new(list.clone(), false),
                     (&scratch, state),
                     if card { card_budget_gpu } else { budget_gpu },
                     (&src, u64::from(first * STEP)),

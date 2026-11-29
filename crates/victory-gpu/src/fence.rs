@@ -37,6 +37,8 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers, plus optional wait start for profiling).
     waiters: Mutex<Vec<(u64, usize, Option<std::time::Instant>)>>,
+    #[cfg(windows)]
+    host_signal: Mutex<Option<(u64, crate::host::async_compute::Point)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -57,6 +59,8 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        #[cfg(windows)]
+        host_signal: Mutex::default(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -151,11 +155,33 @@ pub(crate) fn set(this: This, value: u64) {
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    #[cfg(windows)]
+    if crate::host::async_compute_active() {
+        *fence(this).host_signal.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
     crate::queue::release_held(false);
     S_OK
+}
+
+#[cfg(windows)]
+pub(crate) fn host_signal(title: usize, this: This, value: u64) {
+    if crate::host::async_compute_active() {
+        let point = crate::host::title_queue_point(title).map(|point| (value, point));
+        *fence(this).host_signal.lock().unwrap_or_else(|e| e.into_inner()) = point;
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn host_wait(title: usize, this: This, value: u64) {
+    if crate::host::async_compute_active()
+        && let Some((signal, point)) = *fence(this).host_signal.lock().unwrap_or_else(|e| e.into_inner())
+        && value <= signal && signal <= completed(this)
+    {
+        crate::host::title_queue_wait(title, point);
+    }
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {

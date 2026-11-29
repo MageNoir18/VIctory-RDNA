@@ -345,6 +345,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    fresh.list.set_title_kind(list.kind);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -618,7 +619,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                list.list.set_title_kind(kind);
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
@@ -712,6 +716,7 @@ fn reset_recording(this: This, pipeline: This) {
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();
+        host.list.set_title_kind(list_type(this));
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -2528,9 +2533,7 @@ fn legacy_barrier_group(list: &crate::host::HostList) {
 #[cfg(windows)]
 fn recorded_enhanced_barriers(this: This, entries: impl Iterator<Item = enhanced::Descriptor>) {
     if let Some(list) = barrier_group_list(this) {
-        if let Some(native) = list.list.enhanced() {
-            native.record(|emit| entries.for_each(emit));
-        } else {
+        if !list.list.record_enhanced(|emit| entries.for_each(emit)) {
             legacy_barrier_group(list);
         }
     }
@@ -2543,10 +2546,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         && let Some(list) = barrier_group_list(this)
     {
         if !groups.is_null()
-            && let Some(native) = list.list.enhanced()
+            && list.list.record_enhanced(|emit| {
+                // SAFETY: the title passes `count` barrier groups.
+                unsafe { enhanced::visit(count, groups, emit) }
+            })
         {
-            // SAFETY: the title passes `count` barrier groups.
-            native.record(|emit| unsafe { enhanced::visit(count, groups, emit) });
             return;
         }
         if !enhanced::requested() && scoped_barriers() && !groups.is_null() {
@@ -2625,6 +2629,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        fresh.list.set_title_kind(list.kind);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the

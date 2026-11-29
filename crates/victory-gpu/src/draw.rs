@@ -2148,7 +2148,13 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            unsafe {
+                if compute {
+                    l.set_compute_pipeline(&p.pso);
+                } else {
+                    l.SetPipelineState(&p.pso);
+                }
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
@@ -3463,7 +3469,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list);
+        let stamp = crate::host::rtstamps::on().then(|| crate::host::rtstamps::before(&list.list)).flatten();
         list.profile_work("dispatch", Some(p), Default::default());
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
@@ -5026,7 +5032,9 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
-        let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
+        let stamp = if kind == DISPATCH && crate::host::rtstamps::on() {
+            crate::host::rtstamps::before(&list.list)
+        } else { None };
         if list.shader_profile.is_some() {
             match kind {
                 MESH => self.profile_graphics(list, "indirect mesh", Some(p)),
@@ -5035,16 +5043,15 @@ impl State {
                 _ => self.profile_graphics(list, "indirect draw", Some(p)),
             }
         }
+        let count_buffer = counter.as_ref().map(|(s, _)| &s.buffer);
+        let count_offset = counter.as_ref().map_or(0, |(s, at)| s.offset(*at));
         unsafe {
-            list.list.ExecuteIndirect(
-                signature.as_ref(),
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+            if kind == DISPATCH {
+                list.list.execute_compute_indirect(signature.as_ref(), max, &bounded, at, count_buffer, count_offset);
+            } else {
+                list.list.ExecuteIndirect(signature.as_ref(), max, &bounded, at, count_buffer, count_offset);
+            }
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

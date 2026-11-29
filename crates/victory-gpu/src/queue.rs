@@ -37,6 +37,8 @@ struct Queue {
     object: Object,
     kind: u32,
     desc: QueueDesc,
+    #[cfg(windows)]
+    host_id: usize,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
@@ -72,7 +74,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(windows)]
 fn waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
+    crate::host::async_compute_active()
+        || *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Whether a submission is held list by list: the lists before the first
@@ -162,13 +165,13 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order);
+        host.execute_late(host_id(this), taken, order);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&now);
+        host.execute_title(host_id(this), &now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -243,7 +246,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&now);
+        host.execute_title(host_id(this), &now);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -328,12 +331,14 @@ pub(crate) fn release_held(all: bool) {
         for q in queues {
             // SAFETY: a live queue: one released is taken off the list.
             let held = unsafe { &(*(q as *const Queue)).held };
+            let title = host_id(q as This);
             let mut held = lock(held);
             loop {
                 match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                        if (!all || crate::host::async_compute_active())
+                            && crate::fence::completed(fence as This) < value =>
                     {
                         break;
                     }
@@ -341,7 +346,7 @@ pub(crate) fn release_held(all: bool) {
                     Some(_) => {}
                 }
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, value) => crate::fence::host_wait(title, fence as This, value),
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -383,14 +388,14 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            host.execute_late(lists, order);
+                            host.execute_late(title, lists, order);
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute(&runs);
+                                        host.execute_title(title, &runs);
                                         true
                                     }
                                     None => false,
@@ -415,6 +420,7 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        crate::fence::host_signal(title, fence as This, value);
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
@@ -480,7 +486,7 @@ pub(crate) fn behind_line(frames: f64) {
 /// will once those in the air have run.
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
+    wait.met() || (crate::host::late() && !crate::host::async_compute_active() && crate::host::late_met(wait))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -507,6 +513,11 @@ pub(crate) extern "system" fn create(
         },
         kind: desc.kind,
         desc,
+        #[cfg(windows)]
+        host_id: {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+            (NEXT.fetch_add(1, Ordering::Relaxed) << 1) | usize::from(desc.kind == 2)
+        },
         #[cfg(windows)]
         held: Default::default(),
     });
@@ -631,7 +642,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&host_lists);
+        host.execute_title(host_id(this), &host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
@@ -741,6 +752,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
     }
+    #[cfg(windows)]
+    crate::fence::host_signal(host_id(this), fence, value);
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
@@ -748,7 +761,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     let _ = this;
-    crate::fence::signal(fence, value)
+    crate::fence::set(fence, value);
+    #[cfg(windows)]
+    release_held(false);
+    S_OK
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -807,10 +823,28 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
             // The fence may have got there meanwhile.
             release_held(false);
+        } else if waits() {
+            crate::fence::host_wait(host_id(this), fence, value);
         }
     }
     let _ = (this, value);
     S_OK
+}
+
+#[cfg(windows)]
+pub(crate) fn compute_queue(title: usize) -> bool {
+    title & 1 != 0
+}
+
+#[cfg(windows)]
+fn host_id(this: This) -> usize {
+    if this.is_null() {
+        0
+    } else if !crate::host::async_compute_active() {
+        this as usize
+    } else {
+        queue(this).host_id
+    }
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {

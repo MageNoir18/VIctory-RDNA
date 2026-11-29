@@ -466,7 +466,7 @@ fn clamp_into(
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as<'a>(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &crate::host::rec::Rec,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: impl Into<ClampBudget<'a>>,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -535,7 +535,7 @@ fn record_clamp_as<'a>(
         l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(&c.pso);
+            l.set_compute_pipeline(&c.pso);
             l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
@@ -657,7 +657,7 @@ impl From<u64> for ClampBudget<'_> {
 /// The clamp needs earlier shader writes to its argument, count and
 /// budget buffers. Keep the legacy wait when the enhanced API is unavailable.
 unsafe fn wait_for_inputs<'a>(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::host::rec::Rec,
     budget: ClampBudget<'a>,
     sources: impl Iterator<Item = &'a ID3D12Resource>,
 ) {
@@ -2275,7 +2275,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // (`eff_count = 2` out of `MAX = 4096`) reusing `dst_buf` in the same list!
         assert!(record_clamp_as(
             &warp.clamp,
-            &warp.list,
+            &crate::host::rec::Rec::new(warp.list.clone(), false),
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, ARGS_OFFSET as u64),
@@ -2322,7 +2322,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // access.
         assert!(record_clamp_as(
             &warp.clamp,
-            &warp.list,
+            &crate::host::rec::Rec::new(warp.list.clone(), false),
             (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
             budget_gpu,
             (&src_buf, ARGS_OFFSET as u64),
@@ -2442,7 +2442,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             assert!(record_clamp_as(
                 &warp.clamp,
-                &warp.list,
+                &crate::host::rec::Rec::new(warp.list.clone(), false),
                 (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
                 budget_gpu,
                 (&src_buf, 0),
@@ -2526,7 +2526,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
 
         assert!(record_clamp_as(
             &warp.clamp,
-            &warp.list,
+            &crate::host::rec::Rec::new(warp.list.clone(), false),
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, 0),
@@ -2737,7 +2737,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         }
         assert!(record_clamp_as(
             &clamp,
-            &warp.list,
+            &crate::host::rec::Rec::new(warp.list.clone(), false),
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
             (&src_buf, 0),
@@ -2916,7 +2916,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         for (groups, src) in windows.iter().zip(&sources) {
             assert!(record_clamp_as(
                 &warp.clamp,
-                &warp.list,
+                &crate::host::rec::Rec::new(warp.list.clone(), false),
                 (&dst_buf, state),
                 budget_gpu,
                 (src, 0),
@@ -3113,7 +3113,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &crate::host::rec::Rec::new(gpu.list.clone(), false), to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
                     }
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
@@ -3226,7 +3226,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 } else {
                     assert!(record_clamp_as(
                         &warp.clamp,
-                        &warp.list,
+                        &crate::host::rec::Rec::new(warp.list.clone(), false),
                         (&dst, D3D12_RESOURCE_STATE_COMMON),
                         budget_gpu,
                         (&src, offset),
@@ -3442,7 +3442,7 @@ void main() {
                 let mut table = None;
                 for i in 0..EXECUTIONS {
                     if run == 0 {
-                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
+                        assert!(record_clamp_as(&gpu.clamp, &crate::host::rec::Rec::new(gpu.list.clone(), false), (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
                         batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);

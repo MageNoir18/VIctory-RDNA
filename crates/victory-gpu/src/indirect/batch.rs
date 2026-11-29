@@ -307,12 +307,12 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
-    record_resolved(c, l, (dst, before), budget.into(), sources, jobs, None);
+    record_resolved(c, &crate::host::rec::Rec::new(l.clone(), false), (dst, before), budget.into(), sources, jobs, None);
 }
 
 pub(super) fn record_resolved(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &crate::host::rec::Rec,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: ClampBudget<'_>,
     sources: [u64; SOURCES],
@@ -330,7 +330,7 @@ pub(super) fn record_resolved(
         wait_for_inputs(l, budget, buffers.into_iter().flatten());
         l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        l.set_compute_pipeline(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
             l.SetComputeRootShaderResourceView(i as u32, source);
         }

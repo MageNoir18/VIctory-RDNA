@@ -39,6 +39,7 @@ const RTV_RING: u32 = 1024;
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     pub(crate) enhanced_barriers: bool,
+    compute: Option<async_compute::Compute>,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -949,7 +950,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -971,7 +971,7 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        let debug = cfg!(any(test, feature = "diagnostics")) && crate::switch::on("VICTORY_D3D12_DEBUG");
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -1074,6 +1074,17 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        let compute = if async_compute::requested() {
+            match async_compute::Compute::new(&device) {
+                Ok(compute) => Some(compute),
+                Err(error) => {
+                    tracing::warn!(%error, "could not initialize the host compute queue");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -1103,10 +1114,11 @@ fn create() -> windows::core::Result<Host> {
                 "host D3D12 adapter"
             );
         }
-        tracing::info!(enhanced_barriers, "host D3D12 device ready");
+        tracing::info!(enhanced_barriers, async_compute = compute.is_some(), "host D3D12 device ready");
         Ok(Host {
             device,
             enhanced_barriers,
+            compute,
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -1132,6 +1144,20 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+}
+
+pub(crate) fn async_compute_active() -> bool {
+    made_host().is_some_and(|host| host.compute.is_some())
+}
+
+pub(crate) fn title_queue_point(title: usize) -> Option<async_compute::Point> {
+    made_host()?.compute.as_ref()?.title_point(title)
+}
+
+pub(crate) fn title_queue_wait(title: usize, point: async_compute::Point) {
+    if let Some(compute) = made_host().and_then(|host| host.compute.as_ref()) {
+        compute.title_wait(title, point);
     }
 }
 
@@ -2571,6 +2597,8 @@ fn late_stage() -> u8 {
             Ok("3") => 3,
             // The relay alone: on top of stage 3.
             Err(_) if crate::shadow::relay() => 3,
+            // The native engines can overlap while work is still in flight.
+            Err(_) if async_compute_active() => 1,
             _ => 0,
         }
     })
@@ -3919,6 +3947,7 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 pub(crate) mod rec;
+pub(crate) mod async_compute;
 mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
@@ -4547,6 +4576,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
+            self.before_direct_maintenance();
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -5025,6 +5055,9 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
+                    if let Some(compute) = &self.compute {
+                        compute.before_copy_readback(queue)?;
+                    }
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
@@ -5037,6 +5070,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                self.before_direct_maintenance();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5457,9 +5491,49 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        self.execute_title(0, runs);
+    }
+
+    pub(crate) fn execute_title(&self, title: usize, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, title);
+    }
+
+    fn before_direct_maintenance(&self) {
+        if let Some(compute) = &self.compute
+            && let Err(error) = compute.before_direct_maintenance(&self.queue)
+        {
+            fail(format_args!("ordering direct maintenance after compute failed ({error})"));
+        }
+    }
+
+    fn send_async(
+        &self, title: usize, lists: &[Option<ID3D12CommandList>],
+        engines: &[(async_compute::Engine, bool)], cuts: &[usize], value: u64,
+    ) -> windows::core::Result<()> {
+        let compute = self.compute.as_ref().unwrap();
+        let mut before = None;
+        let mut start = 0;
+        for end in cuts.iter().copied().chain([lists.len()]) {
+            while start < end {
+                let engine = engines[start].0;
+                let stop = (start + 1..end)
+                    .find(|&i| engines[i].0 != engine)
+                    .unwrap_or(end);
+                if engines[start..stop].iter().any(|&(_, maintenance)| maintenance) {
+                    compute.before_direct_maintenance(&self.queue)?;
+                }
+                before = Some(compute.send(&self.queue, engine, title, before, &lists[start..stop])?);
+                start = stop;
+            }
+        }
+        if let Some(point) = before {
+            compute.retire(point, &self.fence, value)?;
+        } else {
+            compute.retire_empty(&self.fence, value)?;
+        }
+        Ok(())
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -5468,13 +5542,13 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
-        self.execute_parts(lists, order, &[]);
+    pub(crate) fn execute_late(&self, title: usize, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        self.execute_parts(title, lists, order, &[]);
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
-    pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    pub(crate) fn execute_parts(&self, title: usize, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order, None);
             return;
@@ -5488,20 +5562,20 @@ impl Host {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_parts(title, lists, order, &first);
+                    self.execute_parts(title, more, behind, &second);
                 }
-                Err((lists, order)) => self.send_late(lists, order, parts),
+                Err((lists, order)) => self.send_late(title, lists, order, parts),
             }
             return;
         }
-        self.send_late(lists, order, parts);
+        self.send_late(title, lists, order, parts);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, title: usize, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            self.submit(&runs, parts, true, title)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -5561,7 +5635,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, 0) else {
             return 0;
         };
         let number = sent.number;
@@ -5809,7 +5883,7 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, title: usize) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -5908,6 +5982,14 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        let enabled = self.compute.is_some();
+        let title_compute = enabled && crate::queue::compute_queue(title);
+        // A Direct prelude can touch the same translator-owned copies
+        // as work already in flight on Compute.
+        let mut engines = Vec::new();
+        let mut compute_lists = 0;
+        let mut compute_dispatches = 0;
+        let mut fallback_lists = 0;
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         // Diagnostics: where each list of `lists` starts and what it is, for
@@ -6009,6 +6091,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
+                if enabled {
+                    engines.push((async_compute::Engine::Direct, true));
+                }
             }
             prelude_ns += t1.elapsed().as_nanos() as u64;
             #[cfg(feature = "diagnostics")]
@@ -6019,7 +6104,20 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            let own_list = _run == 0 && own.is_some();
+            let compute = (title_compute && !own_list).then(|| list.list.compute_list()).flatten();
+            if let Some((list, dispatches)) = compute {
+                lists.push(Some(list));
+                engines.push((async_compute::Engine::Compute, false));
+                compute_lists += 1;
+                compute_dispatches += dispatches;
+            } else {
+                lists.push(list.list.direct().cast().ok());
+                if enabled {
+                    engines.push((async_compute::Engine::Direct, own_list || title == 0));
+                    fallback_lists += u64::from(title_compute && !own_list);
+                }
+            }
         }
         SUBMIT_PHASES[4].fetch_add(deferred_ns, Ordering::Relaxed);
         SUBMIT_PHASES[5].fetch_add(prelude_ns, Ordering::Relaxed);
@@ -6080,6 +6178,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             marks.push((lists.len(), crate::copystat::Timed::Compare));
             lists.push(Some(check));
+            if enabled {
+                engines.push((async_compute::Engine::Direct, false));
+            }
         }
         {
             let now = std::time::Instant::now();
@@ -6115,6 +6216,10 @@ impl Host {
             marks.insert(0, (0, crate::copystat::Timed::Other));
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
+            if enabled {
+                engines.insert(0, (async_compute::Engine::Direct, false));
+                engines.push((async_compute::Engine::Direct, false));
+            }
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -6124,18 +6229,27 @@ impl Host {
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
+                if enabled {
+                    engines.insert(0, (async_compute::Engine::Direct, false));
+                    engines.push((async_compute::Engine::Direct, false));
+                }
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
+            let signalled = if self.compute.is_some() {
+                self.send_async(title, &lists, &engines, &cuts, *submitted)
+            } else { unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
-            };
+            }};
+            if title_compute {
+                async_compute::count(compute_lists, compute_dispatches, fallback_lists);
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6195,11 +6309,20 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                let sent = if enabled {
+                    // Timing groups are subslices of the same ordered list array.
+                    let from = group.as_ptr().offset_from(lists.as_ptr()) as usize;
+                    let sent = self.send_async(title, group, &engines[from..from + group.len()], &[], *submitted);
+                    if let Err(error) = &sent {
+                        fail(format_args!("a host async compute submission failed ({error})"));
+                    }
+                    sent
+                } else {
+                    self.queue.ExecuteCommandLists(group);
+                    self.queue.Signal(&self.fence, *submitted)
+                };
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
+                let waited = sent
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
@@ -6251,6 +6374,9 @@ impl Host {
                 }
             }
             let _ = (_i, started);
+        }
+        if title_compute {
+            async_compute::count(compute_lists, compute_dispatches, fallback_lists);
         }
         let _ = &firsts;
         self.collect_shader_profile(*submitted, this_submission, runs.iter().copied());
@@ -6727,7 +6853,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -6807,12 +6933,13 @@ impl HostList {
         let reset = unsafe {
             self.allocator
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.direct().Reset(&self.allocator, None))
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         } else {
             self.list.reset_enhanced();
+            self.list.reset_compute();
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -9988,6 +10115,9 @@ impl Meter {
             upq::line(frames);
             rec::line(frames);
             crate::list::enhanced::line(frames);
+            if async_compute_active() {
+                async_compute::line(frames);
+            }
             spans::line(frames);
             shader_profile::line(frames);
             crate::shadow::back_line(frames);
