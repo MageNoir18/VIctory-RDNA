@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::list::enhanced;
+
 /// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=1`, or its phase
 /// of `VICTORY_AB`).
 pub(crate) fn on() -> bool {
@@ -42,13 +44,43 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    enhanced: Option<enhanced::CommandList>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
-    pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    pub(crate) fn new(list: ID3D12GraphicsCommandList, enhanced: bool) -> Self {
+        let enhanced = if enhanced {
+            let interface = enhanced::CommandList::new(&list);
+            if interface.is_none() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("host list has no ID3D12GraphicsCommandList7"));
+            }
+            interface
+        } else {
+            None
+        };
+        Self { list, enhanced, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    }
+
+    pub(crate) fn enhanced(&self) -> Option<&enhanced::CommandList> {
+        let enhanced = self.enhanced.as_ref()?;
+        // The native call must follow any queued legacy transitions.
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        Some(enhanced)
+    }
+
+    pub(super) fn reset_enhanced(&self) {
+        if let Some(enhanced) = &self.enhanced {
+            enhanced.reset();
+        }
+    }
+
+    pub(super) fn recorded_enhanced(&self) -> bool {
+        self.enhanced.as_ref().is_some_and(enhanced::CommandList::emitted)
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.

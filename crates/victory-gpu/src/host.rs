@@ -38,6 +38,7 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    pub(crate) enhanced_barriers: bool,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -959,7 +960,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
-            tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
+            tracing::warn!(error = %e, enhanced_barriers = false, "no host D3D12 device; command lists will not run");
             None
         }
     })
@@ -1032,6 +1033,8 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        let enhanced_barriers = crate::list::enhanced::requested()
+            && crate::list::enhanced::available(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -1100,9 +1103,10 @@ fn create() -> windows::core::Result<Host> {
                 "host D3D12 adapter"
             );
         }
-        tracing::info!("host D3D12 device ready");
+        tracing::info!(enhanced_barriers, "host D3D12 device ready");
         Ok(Host {
             device,
+            enhanced_barriers,
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -4336,7 +4340,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
-                list: rec::Rec::new(list),
+                list: rec::Rec::new(list, self.enhanced_barriers),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6807,6 +6811,8 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        } else {
+            self.list.reset_enhanced();
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -7348,7 +7354,8 @@ impl HostList {
                 return false;
             }
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.list.recorded_enhanced()
+            && self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -9980,6 +9987,7 @@ impl Meter {
             crate::title_wait::line(frames);
             upq::line(frames);
             rec::line(frames);
+            crate::list::enhanced::line(frames);
             spans::line(frames);
             shader_profile::line(frames);
             crate::shadow::back_line(frames);

@@ -19,6 +19,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod enhanced;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -812,6 +814,17 @@ pub(crate) struct BarrierGroup {
     pub(crate) barriers: *const u8,
 }
 
+/// The four sync and access masks at the start of every Xbox barrier.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobalBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+}
+
 /// Enhanced buffer barrier (`D3D12_BUFFER_BARRIER`, 40 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -842,12 +855,28 @@ pub(crate) struct TextureBarrier {
 
 #[cfg(windows)]
 const _: () = {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_BARRIER_GROUP, D3D12_BUFFER_BARRIER, D3D12_TEXTURE_BARRIER,
-    };
-    assert!(size_of::<BarrierGroup>() == size_of::<D3D12_BARRIER_GROUP>());
-    assert!(size_of::<BufferBarrier>() == size_of::<D3D12_BUFFER_BARRIER>());
-    assert!(size_of::<TextureBarrier>() == size_of::<D3D12_TEXTURE_BARRIER>());
+    use windows::Win32::Graphics::Direct3D12::*;
+    macro_rules! same_layout {
+        ($guest:ty, $host:ty, $($field:ident => $pc:ident),+ $(,)?) => {
+            assert!(size_of::<$guest>() == size_of::<$host>());
+            assert!(align_of::<$guest>() == align_of::<$host>());
+            $(assert!(offset_of!($guest, $field) == offset_of!($host, $pc));)+
+        };
+    }
+    same_layout!(BarrierGroup, D3D12_BARRIER_GROUP,
+        kind => Type, count => NumBarriers, barriers => Anonymous);
+    same_layout!(GlobalBarrier, D3D12_GLOBAL_BARRIER,
+        sync_before => SyncBefore, sync_after => SyncAfter,
+        access_before => AccessBefore, access_after => AccessAfter);
+    same_layout!(BufferBarrier, D3D12_BUFFER_BARRIER,
+        sync_before => SyncBefore, sync_after => SyncAfter,
+        access_before => AccessBefore, access_after => AccessAfter,
+        resource => pResource, offset => Offset, size => Size);
+    same_layout!(TextureBarrier, D3D12_TEXTURE_BARRIER,
+        sync_before => SyncBefore, sync_after => SyncAfter,
+        access_before => AccessBefore, access_after => AccessAfter,
+        layout_before => LayoutBefore, layout_after => LayoutAfter,
+        resource => pResource, subresources => Subresources, flags => Flags);
 };
 
 /// Extracted resource handles from a title's enhanced barrier groups.
@@ -2472,23 +2501,55 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
-/// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
+#[cfg(windows)]
+fn barrier_group_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list(this)?;
+    with_state(this, |_, state| state.synced());
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::barrier_test() & 1 != 0 {
+        return None;
+    }
+    Some(list)
+}
+
+#[cfg(windows)]
+fn legacy_barrier_group(list: &crate::host::HostList) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    enhanced::legacy_fallback();
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+    // SAFETY: the same layout; no resource named and the list is open.
+    unsafe {
+        let barrier = std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER);
+        list.list.barriers(&[barrier]);
+    }
+}
+
+#[cfg(windows)]
+fn recorded_enhanced_barriers(this: This, entries: impl Iterator<Item = enhanced::Descriptor>) {
+    if let Some(list) = barrier_group_list(this) {
+        if let Some(native) = list.list.enhanced() {
+            native.record(|emit| entries.for_each(emit));
+        } else {
+            legacy_barrier_group(list);
+        }
+    }
+}
+
+/// Xbox enhanced barriers `(group count, groups)`.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = barrier_group_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        #[cfg(feature = "diagnostics")]
-        if crate::copystat::barrier_test() & 1 != 0 {
+        if !groups.is_null()
+            && let Some(native) = list.list.enhanced()
+        {
+            // SAFETY: the title passes `count` barrier groups.
+            native.record(|emit| unsafe { enhanced::visit(count, groups, emit) });
             return;
         }
-        if scoped_barriers() && !groups.is_null() {
+        if !enhanced::requested() && scoped_barriers() && !groups.is_null() {
             // SAFETY: the title passes `count` barrier groups.
             match unsafe { extract_barrier_group_resources(count, groups) } {
                 BarrierGroupExtract::Empty => return,
@@ -2499,12 +2560,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 BarrierGroupExtract::Global => {}
             }
         }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.barriers(&[barrier]) };
+        legacy_barrier_group(list);
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
@@ -2927,5 +2983,301 @@ mod tests {
         };
         unsafe { list.ResourceBarrier(d3d_barriers) };
         unsafe { list.Close() }.expect("targeted and global UAV barriers must close cleanly");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enhanced_barriers_widen_invalid_masks() {
+        let masks = GlobalBarrier {
+            sync_before: 0x80,   // compute
+            sync_after: 0x10,    // pixel
+            access_before: 0x10, // UAV
+            access_after: 0x80,  // SRV
+        };
+        assert_eq!(masks.sanitized(), masks);
+        assert_eq!(
+            GlobalBarrier {
+                sync_before: masks.sync_before | 0x20000000,
+                ..masks
+            }
+            .sanitized(),
+            GlobalBarrier {
+                sync_before: 1,
+                ..masks
+            },
+        );
+        assert_eq!(
+            GlobalBarrier {
+                access_after: 0x40000000 | masks.access_after,
+                ..masks
+            }
+            .sanitized(),
+            GlobalBarrier {
+                sync_after: 1,
+                ..masks
+            },
+        );
+        assert_eq!(
+            GlobalBarrier {
+                sync_before: 0,
+                access_after: 0x80000080,
+                ..masks
+            }
+            .sanitized(),
+            GlobalBarrier {
+                sync_before: 1,
+                ..masks
+            },
+        );
+        assert_eq!(
+            GlobalBarrier {
+                sync_before: 0,
+                access_before: 0x80000000,
+                ..masks
+            }
+            .sanitized(),
+            GlobalBarrier {
+                sync_before: 0,
+                access_before: 0x80000000,
+                ..masks
+            },
+        );
+        assert_eq!(
+            GlobalBarrier {
+                sync_before: 0x280,
+                ..masks
+            }
+            .sanitized(),
+            GlobalBarrier {
+                sync_before: 1,
+                ..masks
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enhanced_barriers_close_with_legacy_texture_transitions() {
+        use crate::shadow::{self, BarrierTarget, Shadow};
+        use enhanced::{Descriptor, Kind};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+        use windows::core::Interface;
+
+        // Enabling the debug layer can invalidate existing devices. Isolate it
+        // from other tests, which initialize D3D12 in parallel.
+        const CHILD: &str = "VICTORY_ENHANCED_BARRIER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "list::tests::enhanced_barriers_close_with_legacy_texture_transitions",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("VICTORY_JOIN_BARRIERS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            eprint!("{stderr}");
+            return;
+        }
+
+        // SAFETY: normal D3D12 creation and recording with live objects.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok() {
+                debug.iter().for_each(|layer| layer.EnableDebugLayer());
+            }
+            let mut device: Option<ID3D12Device> = None;
+            let adapter = if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+                && device.as_ref().is_some_and(enhanced::supported)
+            {
+                "default adapter"
+            } else {
+                device = None;
+                if let Ok(warp) = crate::host::warp_adapter() {
+                    let _ = D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device);
+                }
+                "WARP"
+            };
+            let Some(device) = device.filter(enhanced::supported) else {
+                eprintln!(
+                    "Skipping native enhanced barrier validation: no supported D3D12 adapter"
+                );
+                return;
+            };
+            assert!(enhanced::available(&device));
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let raw: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            let list = crate::host::rec::Rec::new(raw, true);
+            let mut desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let make = |desc: &D3D12_RESOURCE_DESC| -> ID3D12Resource {
+                let mut resource = None;
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap();
+                resource.unwrap()
+            };
+            let unique = Shadow::register_test_barrier_shadow(make(&desc), 0x10000, 256);
+            let alias_a = Shadow::register_test_barrier_shadow(make(&desc), 0x30000, 256);
+            let alias_b = Shadow::register_test_barrier_shadow(make(&desc), 0x30080, 256);
+            assert!(matches!(
+                shadow::barrier_target(0x10000, 256),
+                BarrierTarget::One(_)
+            ));
+            assert!(matches!(
+                shadow::barrier_target(0x20000, 256),
+                BarrierTarget::Unresolved
+            ));
+            assert!(matches!(
+                shadow::barrier_target(0x30000, 256),
+                BarrierTarget::Multiple
+            ));
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = 16;
+            desc.Height = 16;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            let texture = make(&desc);
+
+            list.barriers(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let native = list.enhanced().unwrap();
+            let global = Descriptor {
+                kind: Kind::Texture,
+                masks: GlobalBarrier {
+                    sync_before: 0x40,
+                    sync_after: 0x10,
+                    access_before: 0x8,
+                    access_after: 0x80,
+                },
+                address: 0,
+                len: 0,
+            };
+            let scoped = Descriptor {
+                kind: Kind::Buffer,
+                masks: GlobalBarrier {
+                    sync_before: 0x200,
+                    sync_after: 0x80,
+                    access_before: 0x400,
+                    access_after: 0x80,
+                },
+                address: 0x10000,
+                len: 256,
+            };
+            native.record(|emit| {
+                emit(Descriptor {
+                    masks: GlobalBarrier {
+                        sync_before: 0xc0,
+                        access_before: 0x18,
+                        ..global.masks
+                    },
+                    ..global
+                });
+                emit(scoped);
+                emit(scoped);
+                emit(Descriptor {
+                    address: 0x20000,
+                    ..scoped
+                });
+                emit(Descriptor {
+                    address: 0x30000,
+                    ..scoped
+                });
+                emit(Descriptor {
+                    kind: Kind::Global,
+                    masks: GlobalBarrier {
+                        sync_before: 0,
+                        access_before: 0x80000000,
+                        ..scoped.masks
+                    },
+                    ..global
+                });
+            });
+            assert_eq!(native.bound_buffers(), 1);
+            for (key, start) in [(unique, 0x10000), (alias_a, 0x30000), (alias_b, 0x30080)] {
+                shadow::unregister(key, start);
+            }
+            list.barriers(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            let result = list.Close();
+            if let Ok(messages) = device.cast::<ID3D12InfoQueue>() {
+                for index in 0..messages.GetNumStoredMessages() {
+                    let mut size = 0;
+                    messages.GetMessage(index, None, &mut size).unwrap();
+                    let mut storage = vec![0u64; size.div_ceil(8)];
+                    let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    messages
+                        .GetMessage(index, Some(message), &mut size)
+                        .unwrap();
+                    let message = &*message;
+                    if message.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                        let text = std::slice::from_raw_parts(
+                            message.pDescription,
+                            message.DescriptionByteLength,
+                        );
+                        panic!("D3D12 debug layer: {}", String::from_utf8_lossy(text));
+                    }
+                }
+            }
+            result.expect("mixed barriers must close cleanly");
+            let name = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| {
+                    factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+                })
+                .and_then(|adapter| adapter.GetDesc1())
+                .map(|desc| {
+                    String::from_utf16_lossy(&desc.Description)
+                        .trim_end_matches('\0')
+                        .to_owned()
+                })
+                .unwrap_or_else(|_| adapter.to_owned());
+            eprintln!(
+                "Native enhanced barriers closed on {name}, debug layer {}",
+                debug.is_some()
+            );
+        }
     }
 }

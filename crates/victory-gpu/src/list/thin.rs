@@ -191,6 +191,18 @@ impl Front {
         }
     }
 
+    fn enhanced_barrier_groups(&mut self, count: u32, groups: *const u8) {
+        if count == 0 || self.closed || self.recording.is_none() {
+            return;
+        }
+        let mut args = vec![ENHANCED_BARRIER_PAYLOAD];
+        // SAFETY: the title passes `count` barrier groups, read during the call.
+        unsafe { super::enhanced::visit(count, groups, |entry| args.extend(entry.words())) };
+        if args.len() > 1 {
+            self.put(BARRIER_GROUPS, &args);
+        }
+    }
+
     fn hand_over(&mut self, external: Option<crate::external::Work>) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() && external.is_none() {
@@ -802,7 +814,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    front(this).barrier_groups_with(count, groups, super::scoped_barriers());
+    let front = front(this);
+    if super::enhanced::requested() {
+        if crate::host::host().is_some_and(|host| host.enhanced_barriers) {
+            front.enhanced_barrier_groups(count, groups);
+        } else {
+            front.barrier_groups(count);
+        }
+    } else {
+        front.barrier_groups_with(count, groups, super::scoped_barriers());
+    }
+}
+
+// Legacy payloads start with the guest group count (a u32).
+const ENHANCED_BARRIER_PAYLOAD: u64 = u64::MAX;
+
+fn enhanced_barrier_entries(words: &[u64]) -> impl Iterator<Item = super::enhanced::Descriptor> {
+    let entries = words.as_chunks::<5>();
+    debug_assert!(entries.1.is_empty(), "partial enhanced barrier entry");
+    entries.0.iter().map(super::enhanced::Descriptor::from_words)
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1016,7 +1046,9 @@ fn translate<const PROFILE: bool>(
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                if w.len() > 1 {
+                if w.first() == Some(&ENHANCED_BARRIER_PAYLOAD) {
+                    super::recorded_enhanced_barriers(list, enhanced_barrier_entries(&w[1..]));
+                } else if w.len() > 1 {
                     super::barrier_groups_scoped(list, &w[1..]);
                 } else {
                     super::barrier_groups(list, n as u32, std::ptr::null());
@@ -1356,5 +1388,125 @@ mod tests {
         assert_eq!(records[0], vec![1, res_a as u64]);
         assert_eq!(records[1], vec![1, res_b as u64]);
         assert_eq!(records[2], vec![1]);
+    }
+
+    #[test]
+    fn enhanced_barrier_groups_round_trip_in_order() {
+        use super::GlobalBarrier;
+        use super::enhanced::{Descriptor, Kind};
+
+        let mut front = Front::default();
+        front.recording = Some(Arc::new(Recording::new(0)));
+        let global = GlobalBarrier {
+            sync_before: 0x20000080,
+            sync_after: 0x10,
+            access_before: 0x10,
+            access_after: 0x80,
+        };
+        let resource = crate::resource::test_buffer(256);
+        let (base, _) = crate::resource::buffer_bytes(resource).unwrap();
+        {
+            let buffers = [super::BufferBarrier {
+                sync_before: 0x200,
+                sync_after: 0x80,
+                access_before: 0x400,
+                access_after: 0x80,
+                resource,
+                offset: 64,
+                size: u64::MAX,
+            }];
+            let textures = [
+                super::TextureBarrier {
+                    sync_before: 0x40,
+                    sync_after: 0x10,
+                    access_before: 0x8,
+                    access_after: 0x80,
+                    layout_before: 2,
+                    layout_after: 6,
+                    resource: std::ptr::null(),
+                    subresources: [0; 6],
+                    flags: 0,
+                },
+                super::TextureBarrier {
+                    sync_before: 0x200,
+                    sync_after: 0,
+                    access_before: 0x400,
+                    access_after: 0x80000000,
+                    layout_before: 7,
+                    layout_after: u32::MAX,
+                    resource: std::ptr::null(),
+                    subresources: [0; 6],
+                    flags: 0,
+                },
+            ];
+            let groups = [
+                super::BarrierGroup {
+                    kind: 0,
+                    count: 1,
+                    barriers: (&raw const global).cast(),
+                },
+                super::BarrierGroup {
+                    kind: 2,
+                    count: 1,
+                    barriers: buffers.as_ptr().cast(),
+                },
+                super::BarrierGroup {
+                    kind: 1,
+                    count: 2,
+                    barriers: textures.as_ptr().cast(),
+                },
+            ];
+            front.enhanced_barrier_groups(3, groups.as_ptr().cast());
+            front.enhanced_barrier_groups(1, groups.as_ptr().cast());
+        }
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(resource, 0x10);
+        assert_eq!(release(resource), 0);
+
+        let mut ops = front.words.as_slice();
+        let mut records = Vec::new();
+        while let Some((&header, body)) = ops.split_first() {
+            assert_eq!(header & 0xffff, BARRIER_GROUPS);
+            let len = (header >> 16) as usize;
+            assert_eq!(body[0], ENHANCED_BARRIER_PAYLOAD);
+            records.push(enhanced_barrier_entries(&body[1..len]).collect::<Vec<_>>());
+            ops = &body[len..];
+        }
+        let first = Descriptor {
+            kind: Kind::Global,
+            masks: global,
+            address: 0,
+            len: 0,
+        };
+        assert_eq!(
+            records,
+            vec![
+                vec![
+                    first,
+                    Descriptor {
+                        kind: Kind::Buffer,
+                        masks: GlobalBarrier {
+                            sync_before: 0x200,
+                            sync_after: 0x80,
+                            access_before: 0x400,
+                            access_after: 0x80,
+                        },
+                        address: base as u64 + 64,
+                        len: 192,
+                    },
+                    Descriptor {
+                        kind: Kind::Texture,
+                        masks: GlobalBarrier {
+                            sync_before: 0x240,
+                            sync_after: 0x10,
+                            access_before: 0x408,
+                            access_after: 0x80,
+                        },
+                        address: 0,
+                        len: 0,
+                    },
+                ],
+                vec![first],
+            ]
+        );
     }
 }

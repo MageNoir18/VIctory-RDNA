@@ -4858,6 +4858,16 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    pub(crate) fn register_test_barrier_shadow(buffer: ID3D12Resource, start: u64, len: u64) -> usize {
+        // SAFETY: the caller provides a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let key = windows::core::Interface::as_raw(&buffer) as usize;
+        register(key, start, len, crate::port::BufferUse::General);
+        buffers().get_mut(&(start, key)).unwrap().shadow =
+            Some(Arc::new(Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len)));
+        key
+    }
+
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
@@ -5203,6 +5213,9 @@ struct Entry {
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+// High-water marks bound the backward search for overlapping shadows.
+static LONGEST_BUFFER: AtomicU64 = AtomicU64::new(0);
+static LONGEST_WINDOW: AtomicU64 = AtomicU64::new(0);
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     BUFFERS.write().unwrap_or_else(|e| e.into_inner())
@@ -5274,6 +5287,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64, usage: crate::port::BufferUse) {
     let mut map = buffers();
+    LONGEST_BUFFER.fetch_max(len, Ordering::Relaxed);
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map.insert(
         (start, resource),
@@ -5392,19 +5406,20 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-/// Resolution result for a title buffer range when emitting a scoped UAV barrier.
+/// Resolution result for a title buffer range when emitting a scoped barrier.
 pub(crate) enum BarrierTarget {
     /// No host shadow copy is currently mapped for this range.
     Unresolved,
-    /// Exactly one host shadow copy covers/overlaps this range.
+    /// Exactly one host shadow copy covers this range.
     One(Arc<Shadow>),
     /// Multiple distinct host shadow copies overlap this range (aliased/windowed).
     Multiple,
 }
 
 /// Resolves a title buffer range `[address, address + len)` to its host shadow
-/// copy for a targeted UAV barrier. Returns `Multiple` if more than one host
-/// shadow overlaps the range, or `Unresolved` if none is currently mapped.
+/// copy for a scoped barrier. A partial match cannot guarantee visibility of
+/// the whole range. Views with their own copies and loose windows can alias
+/// the registered buffer, including when the buffer was registered later.
 pub(crate) fn barrier_target(address: u64, len: u64) -> BarrierTarget {
     let Some(end) = address.checked_add(len.max(1)) else {
         return BarrierTarget::Multiple;
@@ -5421,8 +5436,8 @@ pub(crate) fn barrier_target(address: u64, len: u64) -> BarrierTarget {
         }
         true
     };
-    // Entries starting at or before `address` that extend past `address`.
-    for (_, entry) in map.range(..=(address, usize::MAX)).rev().take(64) {
+    let first = address.saturating_sub(LONGEST_BUFFER.load(Ordering::Relaxed));
+    for (_, entry) in map.range((first, 0)..(end, 0)) {
         if entry.end > address
             && let Some(shadow) = &entry.shadow
             && !record(shadow)
@@ -5430,17 +5445,25 @@ pub(crate) fn barrier_target(address: u64, len: u64) -> BarrierTarget {
             return BarrierTarget::Multiple;
         }
     }
-    // Entries starting strictly after `address` and before `end`.
-    for (_, entry) in map.range((address, usize::MAX)..(end, 0)) {
-        if let Some(shadow) = &entry.shadow
-            && !record(shadow)
-        {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let first = address.saturating_sub(LONGEST_WINDOW.load(Ordering::Relaxed));
+    for (&(start, len), shadow) in loose.range((first, 0)..(end, 0)) {
+        if start.saturating_add(len) > address && !record(shadow) {
+            return BarrierTarget::Multiple;
+        }
+    }
+    let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let first = address.saturating_sub(EXACT_MAX);
+    for (&(start, len), (shadow, _)) in exact.1.range((first, 0)..(end, 0)) {
+        if start.saturating_add(len) > address && !record(shadow) {
             return BarrierTarget::Multiple;
         }
     }
     match found {
-        Some(shadow) => BarrierTarget::One(shadow),
-        None => BarrierTarget::Unresolved,
+        Some(shadow) if shadow.start <= address && shadow.start.saturating_add(shadow.len) >= end => {
+            BarrierTarget::One(shadow)
+        }
+        _ => BarrierTarget::Unresolved,
     }
 }
 
@@ -5835,6 +5858,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    LONGEST_WINDOW.fetch_max(len, Ordering::Relaxed);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true, false, crate::port::BufferUse::General).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -5898,6 +5922,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+const EXACT_MAX: u64 = 64 << 20;
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5923,9 +5948,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
-    /// The largest, and no view the title made on purpose: off its dwords.
-    const MOST: u64 = 64 << 20;
-    if len == 0 || len > MOST || !address.is_multiple_of(4) {
+    // These copies are for views whose offsets do not match their stride.
+    if len == 0 || len > EXACT_MAX || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
