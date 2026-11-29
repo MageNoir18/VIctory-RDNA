@@ -1542,6 +1542,25 @@ fn push_run(runs: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
 }
 
 #[cfg(test)]
+mod nested_each_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn work_spread_from_inside_a_job_is_all_done_once() {
+        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..4 * 64).map(|_| AtomicUsize::new(0)).collect());
+        let outer = seen.clone();
+        super::wide_each(4, move |o| {
+            let seen = outer.clone();
+            super::wide_each(64, move |i| {
+                seen[o * 64 + i].fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    }
+}
+
+#[cfg(test)]
 mod push_run_tests {
     #[test]
     fn touching_runs_join_and_apart_ones_stay_apart() {
@@ -1705,6 +1724,66 @@ fn wide(jobs: Vec<Job>) {
     }
 }
 
+/// Whether a pool job's own spread work ([`wide_each`] from inside a job: a
+/// big buffer's refresh copies, [`Shadow::take_all`]) is shared with the
+/// helpers that are free (`VICTORY_WIDE_SPLIT=0`: the job does it alone).
+///
+/// Done alone (run t48), one buffer with megabytes to copy held its whole
+/// refresh on one helper while the others had finished theirs: the
+/// submitting thread waited on that one. Queued as other work is (run t47),
+/// it waited behind other buffers' refreshes. Here its pieces go to the
+/// front of the queue, the job takes them too, and it waits only for the
+/// pieces a helper has begun.
+fn wide_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// [`wide_each`] from inside a job of the pool ([`wide_split`]).
+fn nested_each<W: Fn(usize) + Send + Sync + 'static>(n: usize, work: W) {
+    struct Shared<W> {
+        next: std::sync::atomic::AtomicUsize,
+        done: std::sync::atomic::AtomicUsize,
+        work: W,
+    }
+    fn run<W: Fn(usize)>(shared: &Shared<W>, n: usize) {
+        loop {
+            // (A helper that begins after the last piece was taken does
+            // nothing, and touches nothing of the caller's.)
+            let i = shared.next.fetch_add(1, Ordering::AcqRel);
+            if i >= n {
+                break;
+            }
+            (shared.work)(i);
+            shared.done.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let shared = Arc::new(Shared {
+        next: std::sync::atomic::AtomicUsize::new(0),
+        done: std::sync::atomic::AtomicUsize::new(0),
+        work,
+    });
+    let helpers = wide_threads().min(n - 1);
+    if helpers > 0 {
+        let workers = workers();
+        {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..helpers {
+                let shared = shared.clone();
+                workers.there.fetch_add(1, Ordering::AcqRel);
+                queue.push_front(Box::new(move || run(&shared, n)));
+            }
+        }
+        workers.more.notify_all();
+    }
+    run(&shared, n);
+    // Only the pieces helpers took are left: each is short.
+    while shared.done.load(Ordering::Acquire) < n {
+        std::hint::spin_loop();
+        std::thread::yield_now();
+    }
+}
+
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
@@ -1715,6 +1794,10 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n >= 2 && IN_WIDE.get() && !wide_nested() && wide_split() {
+        nested_each(n, work);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);

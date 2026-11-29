@@ -70,6 +70,45 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
+/// A reference of ours to a descriptor heap, for a thread of ours that works
+/// on it outside any list: the heap lives while it is held, as it does
+/// while the title holds one.
+pub(crate) struct HeapRef(This);
+
+// SAFETY: the heap's state is behind its own locks; the reference count is atomic.
+unsafe impl Send for HeapRef {}
+unsafe impl Sync for HeapRef {}
+
+impl HeapRef {
+    pub(crate) fn new(heap: &Heap) -> Self {
+        let this: This = std::ptr::from_ref(heap).cast();
+        object::add_ref(this);
+        Self(this)
+    }
+
+    pub(crate) fn heap(&self) -> &Heap {
+        heap(self.0)
+    }
+
+    /// Whether it is a reference to `other`.
+    pub(crate) fn is(&self, other: &Heap) -> bool {
+        std::ptr::eq(self.0.cast::<Heap>(), other)
+    }
+}
+
+impl Clone for HeapRef {
+    fn clone(&self) -> Self {
+        object::add_ref(self.0);
+        Self(self.0)
+    }
+}
+
+impl Drop for HeapRef {
+    fn drop(&mut self) {
+        object::release_boxed::<Heap>(self.0);
+    }
+}
+
 impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {

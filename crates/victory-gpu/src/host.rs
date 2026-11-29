@@ -10380,6 +10380,12 @@ impl Meter {
                     crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
                 );
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
+                if crate::draw::texture_thread_on() {
+                    let [passes, ahead, left_out] = crate::draw::TEXTURE_THREAD.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "the texture thread (VICTORY_TEXTURE_THREAD), since the start: {passes} passes, {ahead} textures sent ahead by it, {left_out} passes of lists left out while one of its ran"
+                    );
+                }
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
                 }

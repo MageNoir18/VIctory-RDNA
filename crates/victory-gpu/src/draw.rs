@@ -2670,7 +2670,8 @@ impl State {
         }
         let profiled = (cfg!(feature = "diagnostics") || crate::host::submit_profile()).then(std::time::Instant::now);
         stage.next("the heap pass: textures");
-        self.heap_textures(list, heap, host);
+        texture_thread_heap(heap);
+        Self::heap_textures(Some(list), heap, host);
         stage.end();
         if let Some(profiled) = profiled {
             HEAP_SPLIT[2].fetch_add(profiled.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2750,7 +2751,7 @@ impl State {
         let began = std::time::Instant::now();
         PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
         crate::texture::BAKING.set(bake && bake_exact());
-        self.heap_textures(list, heap, host);
+        Self::heap_textures(Some(list), heap, host);
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
         if bake {
@@ -2847,9 +2848,13 @@ impl State {
     /// in place of others, and contents changed with no descriptor write,
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
+    ///
+    /// `list` is `None` on the texture thread ([`texture_thread_on`]): only the
+    /// slots that need no list are served there (first uploads on the copy
+    /// queue of their own, `crate::texture::ahead`); the others stay due for
+    /// a pass with a list.
     fn heap_textures(
-        &self,
-        list: &HostList,
+        list: Option<&HostList>,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
     ) {
@@ -2857,6 +2862,22 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        // One pass at a time over the queue. A pass that a bake needs waits
+        // for the texture thread's; any other is left out when that runs
+        // (the thread serves what it can, the next frame's pass the rest).
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let _pass = if required || list.is_none() {
+            TEXTURE_PASS.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match TEXTURE_PASS.try_lock() {
+                Ok(pass) => pass,
+                Err(std::sync::TryLockError::Poisoned(pass)) => pass.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    TEXTURE_THREAD[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        };
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -3178,6 +3199,11 @@ impl State {
                 && !baking
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            // The texture thread: only slots shown after their upload, which
+            // may go ahead on their own queue; the rest wait for a list.
+            if list.is_none() && (shows_other || !late) {
+                continue;
+            }
             let view = heap.handle(index).and_then(|handle| {
                 if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
             });
@@ -3213,6 +3239,10 @@ impl State {
                 _ => 0,
             };
             let same = !tabled && crate::texture::unchanged(resource, first);
+            if same && list.is_none() && late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                // Shown after a list's upload: a list's.
+                continue;
+            }
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
@@ -3220,7 +3250,7 @@ impl State {
                 }
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                    if let Some(handle) = heap.handle(index) {
+                    if let (Some(handle), Some(list)) = (heap.handle(index), list) {
                         host.texture_slot_show_after(list, index, handle);
                     }
                 } else {
@@ -3254,9 +3284,18 @@ impl State {
                     crate::texture::ahead::send(job);
                 }
             }
+            // The texture thread does nothing a list must record: a slot
+            // whose texture does not go ahead waits for a list's pass.
+            if list.is_none() {
+                if ahead.is_none() {
+                    continue;
+                }
+                TEXTURE_THREAD[1].fetch_add(1, Ordering::Relaxed);
+            }
             let late = late && ahead.is_none();
             if let Some(view) = &view
                 && ahead.is_none()
+                && let Some(list) = list
             {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
@@ -3278,15 +3317,16 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if shows_other && let (Some(handle), Some(list)) = (heap.handle(index), list) {
                 host.texture_slot_flip(list, index, handle);
             }
-            if late && let Some(handle) = heap.handle(index) {
+            if late && let (Some(handle), Some(list)) = (heap.handle(index), list) {
                 host.texture_slot_show_after(list, index, handle);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
                 && let Some(texture) = texture.filter(|t| crate::pool::fresh(t))
+                && let Some(list) = list
             {
                 use windows::core::Interface;
                 let raw = texture.as_raw() as usize;
@@ -5868,6 +5908,91 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
         last.1 = now;
     }
     (last.2 as u64).max(1)
+}
+
+/// One pass over the queue of textures picked by index at a time
+/// ([`State::heap_textures`]): a list's, or the texture thread's.
+static TEXTURE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The texture thread, since the start: its passes, the textures it sent
+/// ahead, and a list's passes left out while one of its ran.
+pub(crate) static TEXTURE_THREAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The view heap the texture thread serves: the one the last pass with a
+/// list had bound.
+static TEXTURE_HEAP: std::sync::Mutex<Option<crate::descriptor::HeapRef>> = std::sync::Mutex::new(None);
+
+/// Whether first uploads of textures picked by index are also taken by a
+/// thread of their own between passes (`VICTORY_TEXTURE_THREAD=0`: only by
+/// the passes in the lists, as before). It needs the uploads that go ahead
+/// on their own queue (`VICTORY_UPLOAD_AHEAD=1`, `VICTORY_SHOW_AFTER=1`).
+///
+/// In the lists the pass got 3 ms of a recording thread a frame, and up to
+/// 8 with a long queue (runs t47, t48): 10,000-29,000 slots still waited and
+/// areas filled in slowly, while the larger budget cost the frame 6-16 ms.
+/// The thread takes what needs no list beside the frame, as often as every
+/// few milliseconds; the passes in the lists keep the rest.
+pub(crate) fn texture_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TEXTURE_THREAD").is_none_or(|v| v != "0")
+            && crate::texture::ahead::on()
+            && crate::descriptor::host::show_after()
+    })
+}
+
+/// The milliseconds one pass of the texture thread may take
+/// (`VICTORY_TEXTURE_THREAD_MS`, 3 if not given), and its rest between passes.
+fn texture_thread_ms() -> (u64, u64) {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_THREAD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 50)
+    });
+    (ms, 5)
+}
+
+/// The pass with a list saw `heap` bound: the texture thread serves it (and is
+/// started, the first time).
+fn texture_thread_heap(heap: &crate::descriptor::Heap) {
+    if !texture_thread_on() || heap.host().is_none() {
+        return;
+    }
+    {
+        let mut current = TEXTURE_HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|known| known.is(heap)) {
+            return;
+        }
+        *current = Some(crate::descriptor::HeapRef::new(heap));
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-textures".into()).spawn(|| {
+            crate::cores::keep_helper_on_fast_cores("victory-textures");
+            let (ms, rest) = texture_thread_ms();
+            tracing::info!(ms, rest, "textures picked by index: first uploads also taken by a thread of their own (VICTORY_TEXTURE_THREAD)");
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(rest));
+                // In the world only: loading screens give the lists' passes
+                // their whole budget.
+                if !world_frame(crate::frame::current()) {
+                    continue;
+                }
+                let Some(heap) = TEXTURE_HEAP.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                    continue;
+                };
+                let Some(host) = heap.heap().host() else {
+                    continue;
+                };
+                TEXTURE_THREAD[0].fetch_add(1, Ordering::Relaxed);
+                PASS_BUDGET.set(Some((ms, 64 << 20, false)));
+                State::heap_textures(None, heap.heap(), host);
+                PASS_BUDGET.set(None);
+            }
+        });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "the texture thread could not be started");
+        }
+    });
 }
 
 /// The milliseconds one pass of [`State::heap_textures`] may take in a frame
