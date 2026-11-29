@@ -264,6 +264,30 @@ pub fn fast_legacy_mul() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_FAST_LEGACY_MUL").is_ok_and(|v| v.trim() == "1"))
 }
 
+// Standalone translation can emit an opted-in variant without a device.
+// The runtime supplies the actual device capability before translating.
+static NATIVE_F16_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_native_f16_supported(supported: bool) {
+    NATIVE_F16_SUPPORTED.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NATIVE_F16_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether to emit native half arithmetic for opted-in translations.
+pub fn native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NATIVE_F16_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_F16").is_some_and(|v| v == "1"))
+        && NATIVE_F16_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code

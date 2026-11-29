@@ -175,11 +175,24 @@ pub(crate) fn host_signal(title: usize, this: This, value: u64) {
 }
 
 #[cfg(windows)]
+fn pending_gpu_signal(this: This, value: u64) -> Option<crate::host::async_compute::Point> {
+    if !crate::host::async_compute_active() {
+        return None;
+    }
+    let pending = *fence(this).host_signal.lock().unwrap_or_else(|e| e.into_inner());
+    pending.and_then(|(signal, point)| (value <= signal).then_some(point))
+}
+
+/// A queue can schedule past a wait as soon as its producer has queued a
+/// real GPU signal. CPU polls and event waiters still observe copy-back.
+#[cfg(windows)]
+pub(crate) fn queue_wait_ready(this: This, value: u64) -> bool {
+    completed(this) >= value || pending_gpu_signal(this, value).is_some()
+}
+
+#[cfg(windows)]
 pub(crate) fn host_wait(title: usize, this: This, value: u64) {
-    if crate::host::async_compute_active()
-        && let Some((signal, point)) = *fence(this).host_signal.lock().unwrap_or_else(|e| e.into_inner())
-        && value <= signal && signal <= completed(this)
-    {
+    if completed(this) < value && let Some(point) = pending_gpu_signal(this, value) {
         crate::host::title_queue_wait(title, point);
     }
 }

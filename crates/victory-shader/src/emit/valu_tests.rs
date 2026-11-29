@@ -522,6 +522,32 @@ fn packed_add_selects_halves_of_inline_constants() {
     }
 }
 
+#[test]
+fn native_packed_float_uses_half_and_preserves_both_results() {
+    // Each operand contains different values in its high and low halves.
+    let inputs = [[0xc000_3e00, 0x3800_4000, 0x4400_3c00, 0]];
+    for (opcode, want) in [(0x0f, 0xbe00_4300), (0x10, 0xbc00_4200), (0x0e, 0x4200_4400)] {
+        let words = [0xcc00_4000 | opcode << 16, 0x1802_0501 | (0x103 << 18)];
+        super::NATIVE_F16_HERE.set(Some(true));
+        let shader = build_valu_cs(&words);
+        super::NATIVE_F16_HERE.set(None);
+        run_cases(&shader, &inputs, |backend, _, _, got| assert_eq!(got, want, "{backend}, opcode {opcode:#x}"));
+    }
+}
+
+#[test]
+fn native_packed_conversion_rounds_toward_zero() {
+    super::NATIVE_F16_HERE.set(Some(true));
+    let shader = build_valu_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
+    super::NATIVE_F16_HERE.set(None);
+    let cases = [
+        [1.0008f32.to_bits(), (-65536.0f32).to_bits(), 0, 0],
+        [(-0.0f32).to_bits(), f32::INFINITY.to_bits(), 0, 0],
+    ];
+    let expected = [0xfbff_3c00, 0x7c00_8000];
+    run_cases(&shader, &cases, |backend, index, _, got| assert_eq!(got, expected[index], "{backend}"));
+}
+
 /// The float `v_cvt_f32_f64` gives for `x`: Rust's rounding (to nearest
 /// even), with results below the smallest normal float flushed to signed
 /// zero as the console's default float mode does.

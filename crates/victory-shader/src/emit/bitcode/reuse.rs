@@ -1,4 +1,5 @@
 use super::{Bin, Const, Effect, Module, Op, V, map_operands};
+use super::uniformity::{Control, uniform};
 use std::collections::{HashMap, VecDeque};
 
 /// A descriptor index made of group-uniform values. Keep the leaves as SSA
@@ -65,48 +66,6 @@ impl Index {
     }
 }
 
-/// Values identical in all lanes of the group, regardless of which path
-/// executes the definition. In particular, a varying loop phi or a load
-/// through an SRV/UAV is no proof of uniformity.
-pub(super) fn group_uniform(m: &Module, v: V, memo: &mut [Option<bool>], depth: u32) -> bool {
-    match v {
-        V::Const(i) => !matches!(m.consts[i as usize].1, Const::Undef),
-        V::Inst(i) if depth != 0 => {
-            let i = i as usize;
-            if let Some(value) = memo[i] {
-                return value;
-            }
-            let mut uniform = |v| group_uniform(m, v, memo, depth - 1);
-            let value = match &m.insts[i].op {
-                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => uniform(*a) && uniform(*b),
-                Op::Cast(_, v) | Op::Extract(v, _) => uniform(*v),
-                Op::Select(c, a, b) => uniform(*c) && uniform(*a) && uniform(*b),
-                Op::Call(f, args) => {
-                    let name = m.funcs[*f as usize].name.as_str();
-                    (matches!(
-                        name,
-                        "dx.op.groupId.i32"
-                            | "dx.op.createHandleFromBinding"
-                            | "dx.op.createHandle"
-                            | "dx.op.createHandleFromHeap"
-                            | "dx.op.annotateHandle"
-                            | "dx.op.cbufferLoadLegacy.i32"
-                            | "dx.op.cbufferLoadLegacy.f32"
-                    ) || name == "dx.op.binaryWithTwoOuts.i32"
-                        || name.starts_with("dx.op.binary.")
-                        || name.starts_with("dx.op.unary.")
-                        || name.starts_with("dx.op.tertiary."))
-                        && args.iter().copied().all(uniform)
-                }
-                _ => false,
-            };
-            memo[i] = Some(value);
-            value
-        }
-        _ => false,
-    }
-}
-
 fn substitute(m: &mut Module, replacements: &HashMap<V, V>) {
     for blk in &mut m.blocks {
         if let Some(super::Term::CondBr(c, t, f)) = blk.term
@@ -142,19 +101,17 @@ pub(super) fn descriptors(m: &mut Module) -> bool {
     if m.blocks.is_empty() {
         return false;
     }
-    let tree = m.dominator_tree();
-    let effects = m.effects();
+    let control = Control::new(m);
+    let tree = &control.tree;
     let mut groups = HashMap::<Descriptor, Vec<(usize, u32)>>::new();
-    let mut uniform = vec![None; m.insts.len()];
-    let mut owner = vec![usize::MAX; m.insts.len()];
+    let mut invariant = control.uniform_phis(m);
     let mut blocked = vec![false; m.blocks.len()];
     for &b in &tree.order {
-        for &i in &m.blocks[b].phis {
-            owner[i as usize] = b;
-        }
         for &i in &m.blocks[b].body {
-            owner[i as usize] = b;
-            blocked[b] |= m.class(&effects, i) == Effect::Writes;
+            // Stores don't change bound descriptors. A discard can
+            // change whether the indexing instruction ever executes.
+            blocked[b] |= matches!(&m.insts[i as usize].op,
+                Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.discard");
             if blocked[b] {
                 continue;
             }
@@ -167,7 +124,7 @@ pub(super) fn descriptors(m: &mut Module) -> bool {
             let [annotation_code, V::Inst(h), properties] = args[..] else {
                 continue;
             };
-            if owner[h as usize] != b {
+            if control.owner[h as usize] != b {
                 continue;
             }
             let Op::Call(create, args) = &m.insts[h as usize].op else {
@@ -178,7 +135,7 @@ pub(super) fn descriptors(m: &mut Module) -> bool {
             };
             if m.funcs[*create as usize].name != "dx.op.createHandleFromHeap"
                 || m.int_k(nonuniform) != Some((1, 0))
-                || !group_uniform(m, index, &mut uniform, 48)
+                || !uniform(m, index, &mut invariant, 48)
             {
                 continue;
             }
@@ -196,32 +153,53 @@ pub(super) fn descriptors(m: &mut Module) -> bool {
         }
     }
 
-    let mut groups: Vec<_> = groups
-        .into_iter()
-        .filter(|(_, occurrences)| occurrences.len() > 1)
-        .collect();
+    let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_by_key(|(_, occurrences)| occurrences[0].1);
     if groups.is_empty() {
         return false;
     }
-    // DFS intervals let us check dominance of both leaves and occurrences.
-    let mut span = vec![(0, 0); m.blocks.len()];
-    let mut sequence = 0;
-    let mut work = vec![(0, false)];
-    while let Some((b, exit)) = work.pop() {
-        if exit {
-            span[b].1 = sequence;
-        } else {
-            span[b].0 = sequence;
-            sequence += 1;
-            work.push((b, true));
-            work.extend(tree.children[b].iter().rev().map(|&s| (s, false)));
-        }
-    }
-    let dominates = |a: usize, b: usize| span[a].0 <= span[b].0 && span[b].0 < span[a].1;
+    let dominates = |a, b| control.dominates(a, b);
     let mut replacements = HashMap::new();
     let mut shared_index = false;
+    let mut preheaders = vec![Vec::new(); m.blocks.len()];
+    for lp in &control.loops {
+        if !matches!(m.blocks[lp.entry].term, Some(super::Term::Br(b)) if b == lp.header) {
+            continue;
+        }
+        let mut b = lp.header;
+        while lp.body.contains(&b) {
+            preheaders[b].push(lp.entry);
+            if blocked[b] {
+                break;
+            }
+            // A conditional body may run zero times. Stay in the prefix
+            // every iteration enters before any branch or side effect.
+            let Some(super::Term::Br(next)) = m.blocks[b].term else { break };
+            if next == b || next == lp.header || !control.dominates(b, next) {
+                break;
+            }
+            b = next;
+        }
+    }
     for (key, group) in groups {
+        let available = |b| key.index.available(&|v| control.available(v, b))
+            && [key.code, key.annotation_code, key.sampler, key.nonuniform, key.properties]
+                .into_iter().all(|v| control.available(v, b));
+        let emit_pair = |m: &mut Module, b| {
+            let index = key.index.emit(m, b);
+            let handle = m.call(b, V::Func(key.create), vec![key.code, index, key.sampler, key.nonuniform]);
+            m.call(b, V::Func(key.annotate), vec![key.annotation_code, handle, key.properties])
+        };
+        let mut hoisted = HashMap::new();
+        for &(block, instruction) in &group {
+            if let Some(preheader) = preheaders[block].iter().copied().find(|&b| available(b)) {
+                let value = *hoisted.entry(preheader).or_insert_with(|| emit_pair(m, preheader));
+                replacements.insert(V::Inst(instruction), value);
+            }
+        }
+        if group.len() < 2 {
+            continue;
+        }
         let mut anticipated = vec![false; m.blocks.len()];
         let mut queue = VecDeque::new();
         let mut in_group = vec![false; m.blocks.len()];
@@ -245,12 +223,6 @@ pub(super) fn descriptors(m: &mut Module) -> bool {
                 }
             }
         }
-        let available = |b| {
-            key.index.available(&|v| match v {
-                V::Inst(i) => owner[i as usize] != usize::MAX && dominates(owner[i as usize], b),
-                _ => true,
-            })
-        };
         for &b in &tree.order {
             if !anticipated[b] || in_group[b] || !available(b) {
                 continue;
@@ -262,17 +234,7 @@ pub(super) fn descriptors(m: &mut Module) -> bool {
             if covered.len() < 2 {
                 continue;
             }
-            let index = key.index.emit(m, b);
-            let h = m.call(
-                b,
-                V::Func(key.create),
-                vec![key.code, index, key.sampler, key.nonuniform],
-            );
-            let annotated = m.call(
-                b,
-                V::Func(key.annotate),
-                vec![key.annotation_code, h, key.properties],
-            );
+            let annotated = emit_pair(m, b);
             for &&(_, i) in &covered {
                 replacements.insert(V::Inst(i), annotated);
             }
@@ -401,27 +363,40 @@ pub(super) fn raw_loads(m: &mut Module) {
 }
 
 /// Delete a broadcast when every active lane already has the same value.
-/// A prior broadcast proves this only inside its own basic-block segment.
+/// A prior broadcast proves this within the same active-lane scope.
 /// A read of the same SRV dwords in those lanes also gives the same value.
 /// Constants and group-uniform values derived from CBVs can cross blocks.
 pub(super) fn first_lanes(m: &mut Module) -> bool {
+    if m.blocks.is_empty() {
+        return false;
+    }
     let effects = m.effects();
-    let mut invariant = vec![None; m.insts.len()];
-    let mut local = vec![false; m.insts.len()];
-    let mut domain = vec![0; m.insts.len()];
-    let mut scope = 0;
+    let control = Control::new(m);
+    let mut invariant = control.uniform_phis(m);
+    let mut wave_uniform = vec![false; m.insts.len()];
+    let mut last_scope = vec![None; m.blocks.len()];
+    let mut next_scope = 0;
+    let mut fresh_scope = || { next_scope += 1; next_scope };
+    let mut broadcasts = HashMap::<_, u32>::new();
     let mut replacements = HashMap::new();
-    for b in &m.blocks {
-        scope += 1;
-        for &i in &b.body {
+    for &b in &control.tree.order {
+        let mut scope = match control.tree.preds[b].as_slice() {
+            &[p] if control.same_iteration(p, b) && match m.blocks[p].term {
+                Some(super::Term::Br(_)) => true,
+                Some(super::Term::CondBr(c, t, f)) => t == f || uniform(m, c, &mut invariant, 48),
+                _ => false,
+            } => last_scope[p].unwrap_or_else(&mut fresh_scope),
+            _ => fresh_scope(),
+        };
+        for &i in &m.blocks[b].body {
             let k = i as usize;
             if m.class(&effects, i) == Effect::Writes {
-                scope += 1;
+                scope = fresh_scope();
             }
-            domain[k] = scope;
             let mut same = |v| {
-                matches!(v, V::Inst(j) if domain[j as usize] == scope && local[j as usize])
-                    || group_uniform(m, v, &mut invariant, 48)
+                matches!(v, V::Inst(j) if wave_uniform[j as usize]
+                    && control.same_iteration(control.owner[j as usize], b))
+                    || uniform(m, v, &mut invariant, 48)
             };
             let alike = match &m.insts[k].op {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => same(*a) && same(*b),
@@ -430,12 +405,19 @@ pub(super) fn first_lanes(m: &mut Module) -> bool {
                 Op::Call(f, args) => {
                     let name = m.funcs[*f as usize].name.as_str();
                     match (name, args.as_slice()) {
-                        ("dx.op.waveReadLaneFirst.i32", [opcode, v])
-                            if m.int_k(*opcode) == Some((32, 118)) =>
+                        (name, [opcode, v])
+                            if name.starts_with("dx.op.waveReadLaneFirst.")
+                                && m.int_k(*opcode) == Some((32, 118)) =>
                         {
                             if same(*v) {
                                 let v = replacements.get(v).copied().unwrap_or(*v);
                                 replacements.insert(V::Inst(i), v);
+                            } else if let Some(&prior) = broadcasts.get(&(scope, *v))
+                                && control.dominates(control.owner[prior as usize], b)
+                            {
+                                replacements.insert(V::Inst(i), V::Inst(prior));
+                            } else {
+                                broadcasts.insert((scope, *v), i);
                             }
                             true
                         }
@@ -449,6 +431,8 @@ pub(super) fn first_lanes(m: &mut Module) -> bool {
                                 && rest.iter().all(|&v| matches!(v, V::Const(_)) || same(v))
                         }
                         _ if name == "dx.op.binaryWithTwoOuts.i32"
+                            || name.starts_with("dx.op.getDimensions.")
+                            || matches!(name, "dx.op.createHandleFromHeap" | "dx.op.annotateHandle")
                             || name.starts_with("dx.op.binary.")
                             || name.starts_with("dx.op.unary.")
                             || name.starts_with("dx.op.tertiary.") =>
@@ -460,8 +444,9 @@ pub(super) fn first_lanes(m: &mut Module) -> bool {
                 }
                 _ => false,
             };
-            local[k] = alike;
+            wave_uniform[k] = alike;
         }
+        last_scope[b] = Some(scope);
     }
     substitute(m, &replacements);
     !replacements.is_empty()
@@ -549,6 +534,37 @@ mod tests {
     }
 
     #[test]
+    fn loop_handle_moves_to_entry_only_if_the_first_iteration_uses_it() {
+        for may_skip in [false, true] {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i1t = m.int(1);
+            let create = function(
+                &mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false,
+            );
+            let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t; 3], false);
+            let sink = function(&mut m, "sink", vec![i32t], true);
+            let entry = m.new_block();
+            let head = m.new_block();
+            let body = m.new_block();
+            let exit = m.new_block();
+            let code = m.i32(0);
+            let slot = m.i32(15);
+            let flag = m.bool(false);
+            let condition = m.undef(i1t);
+            m.terminate(entry, Term::Br(head));
+            m.terminate(head, if may_skip { Term::CondBr(condition, body, exit) } else { Term::Br(body) });
+            let handle = m.call(body, create, vec![code, slot, flag, flag]);
+            let annotated = m.call(body, annotate, vec![code, handle, code]);
+            m.call(body, sink, vec![annotated]);
+            m.terminate(body, Term::CondBr(condition, head, exit));
+            m.terminate(exit, Term::Ret);
+            assert_eq!(descriptors(&mut m), !may_skip);
+            assert_eq!(m.blocks[entry].body.len(), if may_skip { 0 } else { 2 });
+        }
+    }
+
+    #[test]
     fn raw_components_coalesce_up_to_but_not_across_a_write() {
         let mut m = Module::default();
         let i32t = m.int(32);
@@ -608,11 +624,67 @@ mod tests {
         let a = m.call(entry, wave, vec![k, input]);
         let nested = m.call(entry, wave, vec![k, a]);
         m.terminate(entry, Term::Br(next));
-        let later = m.call(next, wave, vec![k, a]);
+        let later = m.call(next, wave, vec![k, input]);
         let result = m.call(next, sink, vec![nested, later]);
         m.terminate(next, Term::Ret);
         assert!(first_lanes(&mut m));
         let V::Inst(result) = result else { panic!() };
-        assert!(matches!(&m.insts[result as usize].op, Op::Call(_, args) if args == &[a, later]));
+        assert!(matches!(&m.insts[result as usize].op, Op::Call(_, args) if args == &[a, a]));
+    }
+
+    #[test]
+    fn induction_is_uniform_until_a_varying_backedge() {
+        for varying in [false, true] {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let wave = function(&mut m, "dx.op.waveReadLaneFirst.i32", vec![i32t; 2], true);
+            let sink = function(&mut m, "sink", vec![i32t], true);
+            let entry = m.new_block();
+            let header = m.new_block();
+            let exit = m.new_block();
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let opcode = m.i32(118);
+            let counter = m.phi(header, i32t);
+            let broadcast = m.call(header, wave, vec![opcode, counter]);
+            let observed = m.call(header, sink, vec![broadcast]);
+            let next = m.bin(header, Bin::Add, counter, one);
+            let i1t = m.int(1);
+            let cond = if varying { m.undef(i1t) } else { m.cmp(header, 32, next, one) };
+            m.set_phi(counter, vec![(zero, entry), (next, header)]);
+            m.terminate(entry, Term::Br(header));
+            m.terminate(header, Term::CondBr(cond, header, exit));
+            m.terminate(exit, Term::Ret);
+            assert_eq!(first_lanes(&mut m), !varying);
+            let V::Inst(observed) = observed else { unreachable!() };
+            assert!(matches!(&m.insts[observed as usize].op, Op::Call(_, args)
+                if args == &[if varying { broadcast } else { counter }]));
+        }
+    }
+
+    #[test]
+    fn a_broadcast_result_stays_uniform_in_a_subset_of_the_defining_lanes() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let input = function(&mut m, "input", vec![], false);
+        let wave = function(&mut m, "dx.op.waveReadLaneFirst.i32", vec![i32t; 2], true);
+        let sink = function(&mut m, "sink", vec![i32t; 2], true);
+        let entry = m.new_block();
+        let then = m.new_block();
+        let exit = m.new_block();
+        let code = m.i32(118);
+        let v = m.call(entry, input, vec![]);
+        let all = m.call(entry, wave, vec![code, v]);
+        let condition = m.undef(i1t);
+        m.terminate(entry, Term::CondBr(condition, then, exit));
+        let subset = m.call(then, wave, vec![code, v]);
+        let redundant = m.call(then, wave, vec![code, all]);
+        let used = m.call(then, sink, vec![subset, redundant]);
+        m.terminate(then, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        assert!(first_lanes(&mut m));
+        let V::Inst(used) = used else { unreachable!() };
+        assert!(matches!(&m.insts[used as usize].op, Op::Call(_, args) if args == &[subset, all]));
     }
 }

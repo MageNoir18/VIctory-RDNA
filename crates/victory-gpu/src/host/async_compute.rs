@@ -118,24 +118,39 @@ impl Compute {
         Ok(())
     }
 
-    pub(super) fn before_direct_maintenance(&self, direct: &ID3D12CommandQueue) -> Result<()> {
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
-        let source = Point { engine: Engine::Compute, value: order.submitted[Engine::Compute as usize] };
-        self.wait(direct, Engine::Direct, source, &mut order)
+    pub(super) fn copy_readback(
+        &self, direct: &ID3D12CommandQueue, copy: &ID3D12CommandQueue,
+        lists: &[Option<ID3D12CommandList>], fence: &ID3D12Fence, value: u64,
+    ) -> Result<()> {
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        // All producers have already queued their signals. Hold the submission
+        // lock until both execution queues are behind the copy so that a later
+        // GPU write cannot race the readback.
+        unsafe {
+            for (source, &point) in self.fences.iter().zip(&order.submitted) {
+                if point != 0 {
+                    copy.Wait(source, point)?;
+                    STATS[3].fetch_add(1, Relaxed);
+                }
+            }
+            copy.ExecuteCommandLists(lists);
+            copy.Signal(fence, value)?;
+            direct.Wait(fence, value)?;
+            self.queue.Wait(fence, value)?;
+        }
+        Ok(())
     }
 
-    pub(super) fn before_copy_readback(&self, copy: &ID3D12CommandQueue) -> Result<()> {
-        let engine = Engine::Compute as usize;
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
-        let value = order.submitted[engine];
-        // SAFETY: the readback queue can only wait for an already submitted
-        // point. The compute queue does not wait for this readback queue.
-        unsafe {
-            if self.fences[engine].GetCompletedValue() < value {
-                copy.Wait(&self.fences[engine], value)?;
-                STATS[3].fetch_add(1, Relaxed);
-            }
-        }
+    pub(super) fn direct_operation(
+        &self, direct: &ID3D12CommandQueue, operation: impl FnOnce(),
+    ) -> Result<()> {
+        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let compute = Point {
+            engine: Engine::Compute, value: order.submitted[Engine::Compute as usize],
+        };
+        self.wait(direct, Engine::Direct, compute, &mut order)?;
+        operation();
+        self.signal(direct, Engine::Direct, &mut order)?;
         Ok(())
     }
 
@@ -145,6 +160,7 @@ impl Compute {
         engine: Engine,
         title: usize,
         before: Option<Point>,
+        shared: bool,
         lists: &[Option<ID3D12CommandList>],
     ) -> Result<Point> {
         let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,24 +168,26 @@ impl Compute {
             Engine::Direct => direct,
             Engine::Compute => &self.queue,
         };
+        let source = match engine {
+            Engine::Direct => Engine::Compute,
+            Engine::Compute => Engine::Direct,
+        };
+        if shared {
+            // Dynamically indexed descriptors can name resources omitted by
+            // the title's per-list tracking. Preserve their submission order
+            // across engines, including translator-owned copies and barriers.
+            let point = Point { engine: source, value: order.submitted[source as usize] };
+            self.wait(target, engine, point, &mut order)?;
+        }
         if let Some(point) = before.or_else(|| order.titles.get(&title).copied()) {
             self.wait(target, engine, point, &mut order)?;
         }
         if let Some(waits) = order.waits.remove(&title) {
-            let source = match engine {
-                Engine::Direct => Engine::Compute,
-                Engine::Compute => Engine::Direct,
-            };
             self.wait(target, engine, Point { engine: source, value: waits[source as usize] }, &mut order)?;
         }
-        let value = &mut order.submitted[engine as usize];
-        *value += 1;
-        let point = Point { engine, value: *value };
         // SAFETY: all lists are closed and have the target queue's type.
-        unsafe {
-            target.ExecuteCommandLists(lists);
-            target.Signal(&self.fences[engine as usize], point.value)?;
-        }
+        unsafe { target.ExecuteCommandLists(lists) };
+        let point = self.signal(target, engine, &mut order)?;
         if title != 0 {
             order.titles.insert(title, point);
             if order.titles.len() > 256 {
@@ -179,6 +197,16 @@ impl Compute {
             }
         }
         Ok(point)
+    }
+
+    fn signal(&self, target: &ID3D12CommandQueue, engine: Engine, order: &mut Order) -> Result<Point> {
+        let slot = engine as usize;
+        let value = order.submitted[slot] + 1;
+        // SAFETY: the fence is the producer's and the order lock pairs the
+        // signal with the operations that precede it on that queue.
+        unsafe { target.Signal(&self.fences[slot], value)? };
+        order.submitted[slot] = value;
+        Ok(Point { engine, value })
     }
 
     pub(super) fn retire(&self, point: Point, fence: &ID3D12Fence, value: u64) -> Result<()> {
@@ -203,6 +231,12 @@ impl ComputeList {
 }
 
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FALLBACKS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+pub(super) fn fallback(reason: String) {
+    let mut counts = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    *counts.get_or_insert_with(HashMap::new).entry(reason).or_default() += 1;
+}
 
 pub(super) fn count(lists: u64, dispatches: u64, fallbacks: u64) {
     for (counter, value) in STATS.iter().zip([lists, dispatches, fallbacks]) {
@@ -217,11 +251,18 @@ pub(super) fn line(frames: f64) {
         compute_queue_lists, compute_queue_dispatches, direct_fallback_lists, cross_queue_waits,
         "title async compute per frame"
     );
+    let counts = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut counts: Vec<_> = counts.into_iter().flatten().collect();
+    counts.sort_unstable();
+    for (reason, lists) in counts {
+        tracing::info!(%reason, lists_per_frame = lists as f64 / frames, "title compute list used DIRECT");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
     use windows::core::s;
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -235,6 +276,7 @@ mod tests {
                 .env(CHILD, "1")
                 .env("VICTORY_ASYNC_COMPUTE", "1")
                 .env("VICTORY_D3D12_DEBUG", "1")
+                .env("VICTORY_D3D12_GBV", "1")
                 .env("VICTORY_ENHANCED_BARRIERS", "1")
                 .output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -248,7 +290,7 @@ mod tests {
             return;
         };
         let compute = host.compute.as_ref().expect("host compute queue");
-        let (upload, mapped) = host.upload_buffer(16).unwrap();
+        let (upload, mapped) = host.upload_buffer(256).unwrap();
         let data = host.uav_buffer(256).unwrap();
         let readback = host.read_back_buffer(4).unwrap();
         let source = r#"
@@ -262,6 +304,41 @@ mod tests {
         // completes. The upload and indirect arguments fit their buffers.
         unsafe {
             mapped.cast::<[u32; 4]>().write([41, 1, 1, 1]);
+            let mut texture: Option<ID3D12Resource> = None;
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_UINT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture,
+            ).unwrap();
+            let texture = texture.unwrap();
+            let texel = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let linear = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_UINT, Width: 1, Height: 1, Depth: 1, RowPitch: 256,
+                        },
+                    },
+                },
+            };
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &shader).unwrap();
             let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(
                 &D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -284,18 +361,23 @@ mod tests {
             let signature = signature.unwrap();
 
             let producer = host.new_list().unwrap();
-            producer.list.CopyBufferRegion(&data, 0, &upload, 0, 4);
+            let transition = super::super::transition;
+            let (src, dst) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            producer.list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_RENDER_TARGET, dst)]);
+            producer.list.CopyTextureRegion(&texel, 0, 0, 0, &linear(&upload), None);
+            producer.list.ResourceBarrier(&[transition(&texture, dst, src)]);
             producer.close();
             let producer_lists = [producer.list.direct().cast().ok()];
-            let point = compute.send(&host.queue, Engine::Direct, 2, None, &producer_lists).unwrap();
-            compute.title_wait(3, point);
+            compute.send(&host.queue, Engine::Direct, 0, None, true, &producer_lists).unwrap();
 
             let work = host.new_list().unwrap();
             work.list.set_title_kind(2);
+            work.budget().expect("the indirect budget stays COMPUTE-eligible");
             let common = D3D12_RESOURCE_STATE_COMMON;
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            let transition = super::super::transition;
-            work.list.ResourceBarrier(&[transition(&data, common, uav)]);
+            work.list.ResourceBarrier(&[transition(&data, common, dst)]);
+            work.list.CopyTextureRegion(&linear(&data), 0, 0, 0, &texel, None);
+            work.list.ResourceBarrier(&[transition(&texture, src, common), transition(&data, dst, uav)]);
             work.list.SetComputeRootSignature(&root);
             work.list.set_compute_pipeline(&pipeline);
             work.list.SetComputeRootUnorderedAccessView(0, data.GetGPUVirtualAddress());
@@ -314,18 +396,17 @@ mod tests {
             let (native, dispatches) = work.list.compute_list().expect("compute recording");
             assert_eq!(native.GetType(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
             assert_eq!(dispatches, 2);
-            let point = compute.send(&host.queue, Engine::Compute, 3, None, &[Some(native)]).unwrap();
-            compute.title_wait(2, point);
+            compute.send(&host.queue, Engine::Compute, 3, None, true, &[Some(native)]).unwrap();
 
             let fallback = host.new_list().unwrap();
             fallback.list.set_title_kind(2);
             fallback.list.RSSetViewports(&[]);
             fallback.list.CopyBufferRegion(&readback, 0, &data, 0, 4);
             fallback.close();
-            assert!(fallback.list.compute_list().is_none());
+            assert!(fallback.list.compute_list().unwrap_err().contains("async_compute.rs"));
             let list: ID3D12CommandList = fallback.list.direct().cast().unwrap();
             assert_eq!(list.GetType(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-            let point = compute.send(&host.queue, Engine::Direct, 2, None, &[Some(list)]).unwrap();
+            let point = compute.send(&host.queue, Engine::Direct, 2, None, true, &[Some(list)]).unwrap();
             compute.retire(point, &host.fence, 1).unwrap();
             host.fence.SetEventOnCompletion(1, host.event).unwrap();
             assert_eq!(WaitForSingleObject(host.event.0, 10_000), WAIT_OBJECT_0);
@@ -344,11 +425,11 @@ mod tests {
             let (native, _) = work.list.compute_list().expect("the compute pair can be reused");
             let gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             compute.queue.Wait(&gate, 1).unwrap();
-            let pending = compute.send(&host.queue, Engine::Compute, 3, None, &[Some(native)]).unwrap();
+            let pending = compute.send(&host.queue, Engine::Compute, 3, None, true, &[Some(native)]).unwrap();
             let empty = host.new_list().unwrap();
             empty.close();
             let independently = compute.send(
-                &host.queue, Engine::Direct, 4, None, &[empty.list.direct().cast().ok()],
+                &host.queue, Engine::Direct, 4, None, false, &[empty.list.direct().cast().ok()],
             ).unwrap();
             let direct_fence = &compute.fences[Engine::Direct as usize];
             direct_fence.SetEventOnCompletion(independently.value, host.event).unwrap();

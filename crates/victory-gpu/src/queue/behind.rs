@@ -545,7 +545,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => crate::fence::queue_wait_ready(fence as This, value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -921,7 +921,7 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
-    let always = crate::fence::completed(fence) < value;
+    let always = !crate::fence::queue_wait_ready(fence, value);
     let queue = super::host_id(this);
     LANE.push_behind(queue, always, Job::Wait(queue, fence as usize, value), || {
         crate::fence::host_wait(queue, fence, value);

@@ -29,6 +29,7 @@ pub(crate) enum Tag {
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -108,6 +109,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -247,6 +250,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -549,6 +555,17 @@ impl Module {
         live
     }
 
+    pub(super) fn uses_half(&self) -> bool {
+        let Some(ty) = self.types.iter().position(|ty| *ty == TypeDef::Half) else {
+            return false;
+        };
+        let half = Ty(ty as u32);
+        let reached = self.reached();
+        self.blocks.iter().zip(reached).any(|(block, reached)| {
+            reached && block.body.iter().any(|&i| self.insts[i as usize].ty == half)
+        })
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -581,6 +598,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),

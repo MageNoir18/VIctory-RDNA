@@ -83,7 +83,7 @@ impl Descriptor {
     #[cfg(test)]
     pub(crate) fn compute_uav_test_barrier() -> Self {
         Self::global(Kind::Global, GlobalBarrier {
-            sync_before: COMPUTE,
+            sync_before: PIXEL | COMPUTE,
             sync_after: COMPUTE,
             access_before: UAV,
             access_after: UAV,
@@ -518,14 +518,14 @@ impl CommandList {
     }
 
     pub(crate) fn record(&self, entries: impl FnOnce(&mut dyn FnMut(Descriptor))) {
-        self.record_with_compute(entries, None);
+        let _ = self.record_with_compute(entries, None);
     }
 
     pub(crate) fn record_with_compute(
         &self,
         entries: impl FnOnce(&mut dyn FnMut(Descriptor)),
         compute: Option<&ID3D12GraphicsCommandList7>,
-    ) -> bool {
+    ) -> Result<(), String> {
         let mut recording = self.recording.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Batch::default();
         entries(&mut |entry| {
@@ -573,14 +573,16 @@ impl CommandList {
             }
             batch.fallback(entry, global, reasons, masks.global_fallback());
         });
-        let compatible = compute.is_some() && batch.compute_compatible();
+        let mut result = Ok(());
         if !batch.groups.is_empty() {
             // SAFETY: an open direct list, with every named shadow held above.
             unsafe { batch.emit(&self.list) };
-            if compatible && let Some(compute) = compute {
-                // SAFETY: the same buffers are held, and the batch's masks
-                // were checked for the compute queue above.
-                unsafe { compute.Barrier(&batch.groups) };
+            if let Some(compute) = compute {
+                result = batch.prepare_compute();
+                if result.is_ok() {
+                    // SAFETY: the same buffers are held and all scopes are legal.
+                    unsafe { compute.Barrier(&batch.groups) };
+                }
             }
             recording.emitted = true;
             if !batch.fallbacks.is_empty() {
@@ -592,7 +594,7 @@ impl CommandList {
             }
             batch.stats.add();
         }
-        compatible
+        result
     }
 
     #[cfg(test)]
@@ -611,20 +613,35 @@ struct Batch {
 }
 
 impl Batch {
-    fn compute_compatible(&self) -> bool {
+    fn prepare_compute(&mut self) -> Result<(), String> {
         const SYNC: u32 = ALL | COMPUTE | RAYTRACING | COPY | SHADING | NON_PIXEL
             | BUILD | COPY_AS | POSTBUILD | CLEAR_UAV | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
         const ACCESS: u32 = UAV | SRV | NO_ACCESS | AS_READ | AS_WRITE | COPY_DEST
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32
             | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32
             | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
-        let compatible = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC,
-                          read: D3D12_BARRIER_ACCESS, write: D3D12_BARRIER_ACCESS| {
-            (before.0 | after.0) as u32 & !SYNC == 0
-                && (read.0 | write.0) as u32 & !ACCESS == 0
+        let adapt = |before: &mut D3D12_BARRIER_SYNC, after: &mut D3D12_BARRIER_SYNC,
+                     read: D3D12_BARRIER_ACCESS, write: D3D12_BARRIER_ACCESS| {
+            if (read.0 | write.0) as u32 & !ACCESS != 0 {
+                return Err(format!("enhanced barrier sync {:#x} -> {:#x}, access {:#x} -> {:#x}",
+                    before.0, after.0, read.0, write.0));
+            }
+            for sync in [before, after] {
+                if sync.0 as u32 & !SYNC != 0 {
+                    // Keep the access and widen execution on this engine. The
+                    // submission fence supplies the external graphics scope.
+                    *sync = D3D12_BARRIER_SYNC_ALL;
+                }
+            }
+            Ok(())
         };
-        self.globals.iter().all(|b| compatible(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter))
-            && self.buffers.iter().all(|b| compatible(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter))
+        for b in &mut self.globals {
+            adapt(&mut b.SyncBefore, &mut b.SyncAfter, b.AccessBefore, b.AccessAfter)?;
+        }
+        for b in &mut self.buffers {
+            adapt(&mut b.SyncBefore, &mut b.SyncAfter, b.AccessBefore, b.AccessAfter)?;
+        }
+        Ok(())
     }
 
     fn fallback(

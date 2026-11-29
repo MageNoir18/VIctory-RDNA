@@ -35,6 +35,8 @@ use std::collections::HashMap;
 
 #[path = "reuse.rs"]
 mod reuse;
+#[path = "uniformity.rs"]
+mod uniformity;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -247,10 +249,10 @@ impl Module {
                 }
             }
         }
-        if passes & REUSE != 0 && reuse::descriptors(self) {
+        if passes & FOLD != 0 && reuse::first_lanes(self) {
             self.merge(passes);
         }
-        if passes & FOLD != 0 && reuse::first_lanes(self) {
+        if passes & REUSE != 0 && reuse::descriptors(self) {
             self.merge(passes);
         }
         if passes & LOADS != 0 && passes & DEAD != 0 {

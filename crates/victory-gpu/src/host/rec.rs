@@ -51,6 +51,7 @@ pub(crate) struct Rec {
     held: Mutex<Held>,
     candidate: AtomicBool,
     compute: Mutex<ComputeRecording>,
+    fallback: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -87,7 +88,7 @@ impl Rec {
         };
         Self {
             list, enhanced, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())),
-            candidate: AtomicBool::new(false), compute: Mutex::default(),
+            candidate: AtomicBool::new(false), compute: Mutex::default(), fallback: Mutex::default(),
         }
     }
 
@@ -99,9 +100,13 @@ impl Rec {
         );
     }
 
-    pub(crate) fn direct_only(&self) {
-        if self.candidate.load(Relaxed) {
-            self.candidate.store(false, Relaxed);
+    pub(crate) fn compute_candidate(&self) -> bool {
+        self.candidate.load(Relaxed)
+    }
+
+    pub(crate) fn direct_only(&self, reason: impl FnOnce() -> String) {
+        if self.candidate.load(Relaxed) && self.candidate.swap(false, Relaxed) {
+            *self.fallback.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason());
         }
     }
 
@@ -123,7 +128,7 @@ impl Rec {
             match compute.acquire(&host.device) {
                 Ok(list) => recording.host = Some(list),
                 Err(error) => {
-                    self.direct_only();
+                    self.direct_only(|| format!("compute allocator or list acquisition: {error}"));
                     tracing::warn!(%error, "could not acquire a host compute list");
                     return;
                 }
@@ -135,15 +140,27 @@ impl Rec {
         }
     }
 
-    pub(super) fn compute_list(&self) -> Option<(ID3D12CommandList, u64)> {
+    /// Records a copy sequence whose barriers use only copy states and COMMON.
+    pub(super) fn record_copy(&self, record: &dyn Fn(&ID3D12GraphicsCommandList)) {
+        record(self.direct());
+        self.record_compute(false, record);
+    }
+
+    pub(super) fn compute_list(&self) -> Result<(ID3D12CommandList, u64), String> {
         if !self.candidate.load(Relaxed) {
-            return None;
+            return Err(self.fallback.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                .unwrap_or_else(|| "recording did not request a COMPUTE list".into()));
         }
         let recording = self.compute.lock().unwrap_or_else(|e| e.into_inner());
-        if !recording.closed {
-            return None;
+        if recording.host.is_none() {
+            return Err("empty COMPUTE recording".into());
         }
-        Some((recording.host.as_ref()?.command_list()?, recording.dispatches))
+        if !recording.closed {
+            return Err("COMPUTE recording is still open".into());
+        }
+        let list = recording.host.as_ref().and_then(ComputeList::command_list)
+            .ok_or_else(|| "COMPUTE command-list interface unavailable".to_owned())?;
+        Ok((list, recording.dispatches))
     }
 
     pub(super) unsafe fn close(&self) -> windows::core::Result<()> {
@@ -154,7 +171,7 @@ impl Rec {
             match unsafe { list.list.Close() } {
                 Ok(()) => recording.closed = true,
                 Err(error) => {
-                    self.direct_only();
+                    self.direct_only(|| format!("COMPUTE Close: {error}"));
                     tracing::warn!(%error, "host compute list did not close. Using the direct recording");
                     recording.host = None;
                 }
@@ -164,7 +181,8 @@ impl Rec {
     }
 
     pub(super) fn reset_compute(&self) {
-        self.direct_only();
+        self.candidate.store(false, Relaxed);
+        *self.fallback.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let recording = std::mem::take(&mut *self.compute.lock().unwrap_or_else(|e| e.into_inner()));
         if recording.closed
             && let Some(list) = recording.host
@@ -176,6 +194,7 @@ impl Rec {
 
     mirror! {
         CopyBufferRegion(dst: &ID3D12Resource, dst_offset: u64, src: &ID3D12Resource, src_offset: u64, bytes: u64);
+        CopyResource(dst: &ID3D12Resource, src: &ID3D12Resource);
         SetDescriptorHeaps(heaps: &[Option<ID3D12DescriptorHeap>]);
         SetComputeRootSignature(root: &ID3D12RootSignature);
         SetComputeRootDescriptorTable(param: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE);
@@ -185,6 +204,16 @@ impl Rec {
         SetComputeRootShaderResourceView(param: u32, address: u64);
         SetComputeRootUnorderedAccessView(param: u32, address: u64);
         SetMarker(metadata: u32, data: Option<*const std::ffi::c_void>, bytes: u32);
+    }
+
+    #[allow(non_snake_case)]
+    pub(crate) unsafe fn CopyTextureRegion(
+        &self, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32,
+        src: *const D3D12_TEXTURE_COPY_LOCATION, region: Option<*const D3D12_BOX>,
+    ) {
+        // Texture copies use the same locations and copy states on both engines.
+        unsafe { self.direct().CopyTextureRegion(dst, x, y, z, src, region) };
+        self.record_compute(false, |list| unsafe { list.CopyTextureRegion(dst, x, y, z, src, region) });
     }
 
     pub(crate) unsafe fn set_compute_pipeline(&self, pipeline: &ID3D12PipelineState) {
@@ -224,11 +253,11 @@ impl Rec {
         let mut entries = Some(entries);
         self.record_compute(false, |list| {
             if let Ok(mirror) = list.cast() {
-                if !enhanced.record_with_compute(entries.take().unwrap(), Some(&mirror)) {
-                    self.direct_only();
+                if let Err(reason) = enhanced.record_with_compute(entries.take().unwrap(), Some(&mirror)) {
+                    self.direct_only(|| reason);
                 }
             } else {
-                self.direct_only();
+                self.direct_only(|| "COMPUTE list has no enhanced barrier interface".into());
             }
         });
         if let Some(entries) = entries {
@@ -316,31 +345,40 @@ impl Rec {
         if !self.candidate.load(Relaxed) {
             return;
         }
-        const COMPUTE_STATES: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
-            | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
-            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0
-            | D3D12_RESOURCE_STATE_COPY_DEST.0
-            | D3D12_RESOURCE_STATE_COPY_SOURCE.0
-            | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0
-            | D3D12_RESOURCE_STATE_PREDICATION.0,
-        );
-        let compatible = barriers.iter().all(|barrier| barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE && match barrier.Type {
-            D3D12_RESOURCE_BARRIER_TYPE_UAV | D3D12_RESOURCE_BARRIER_TYPE_ALIASING => true,
-            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
-                // SAFETY: Type selects the active member.
-                let transition = unsafe { &barrier.Anonymous.Transition };
-                COMPUTE_STATES.contains(transition.StateBefore | transition.StateAfter)
+        for barrier in barriers {
+            if barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE {
+                self.direct_only(|| format!("split legacy barrier flags {:#x}", barrier.Flags.0));
+                return;
             }
-            _ => false,
-        });
-        if compatible {
-            self.record_compute(false, |list| unsafe { list.ResourceBarrier(barriers) });
-        } else {
-            self.direct_only();
+            match barrier.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_UAV | D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {}
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    // SAFETY: Type selects the active member.
+                    let t = unsafe { &barrier.Anonymous.Transition };
+                    if !compute_states(t.StateBefore | t.StateAfter) {
+                        self.direct_only(|| format!("legacy transition {:#x} -> {:#x}", t.StateBefore.0, t.StateAfter.0));
+                        return;
+                    }
+                }
+                _ => {
+                    self.direct_only(|| format!("legacy barrier type {}", barrier.Type.0));
+                    return;
+                }
+            }
         }
+        self.record_compute(false, |list| unsafe { list.ResourceBarrier(barriers) });
     }
+}
+
+pub(super) fn compute_states(states: D3D12_RESOURCE_STATES) -> bool {
+    (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        | D3D12_RESOURCE_STATE_COPY_DEST
+        | D3D12_RESOURCE_STATE_COPY_SOURCE
+        | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+        | D3D12_RESOURCE_STATE_PREDICATION).contains(states)
 }
 
 /// The resource a state change or aliasing names (its interface pointer).
@@ -360,8 +398,10 @@ impl std::ops::Deref for Rec {
     type Target = ID3D12GraphicsCommandList;
 
     /// The list, with what is held recorded first.
+    #[track_caller]
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        self.direct_only();
+        let caller = std::panic::Location::caller();
+        self.direct_only(|| format!("native DIRECT command at {caller}"));
         self.direct()
     }
 }

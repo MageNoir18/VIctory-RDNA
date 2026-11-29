@@ -4316,12 +4316,16 @@ impl<'a> Lower<'a> {
     fn f16_toward_zero(&mut self, f: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let h = self
-            .s
-            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-        let back = self
-            .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+        let (h, back) = if super::native_f16() {
+            let half = self.s.m.half();
+            let rounded = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let back = self.s.m.cast(c, Cast::FpExt, rounded, self.s.t.f32);
+            (self.half_bits(rounded), back)
+        } else {
+            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+            let back = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+            (h, back)
+        };
         let (fa, ba) = (self.unary(6, f), self.unary(6, back));
         // Ordered: never for NaN.
         let away = self.s.m.cmp(c, pred::OGT, ba, fa);
@@ -10291,6 +10295,12 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, r, m16))
     }
 
+    fn half_bits(&mut self, value: V) -> V {
+        let i16t = self.s.m.int(16);
+        let bits = self.s.m.cast(self.cur, Cast::Bitcast, value, i16t);
+        self.s.m.cast(self.cur, Cast::ZExt, bits, self.s.t.i32)
+    }
+
     /// Half `high` of source `k` of a packed (VOP3P) operation, in the low
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
@@ -10307,14 +10317,12 @@ impl<'a> Lower<'a> {
             self.operand(inst, &op)?
         };
         let c = self.cur;
-        let x = if sel {
+        Ok(if sel {
             let k16 = self.s.m.i32(16);
             self.s.m.bin(c, Bin::LShr, x, k16)
         } else {
             x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        })
     }
 
     /// Half `high` of source `k` of `v_pk_fmac_f16`, in the low 16 bits: a
@@ -10331,14 +10339,12 @@ impl<'a> Lower<'a> {
         }
         let x = self.operand(inst, &op)?;
         let c = self.cur;
-        let x = if high {
+        Ok(if high {
             let k16 = self.s.m.i32(16);
             self.s.m.bin(c, Bin::LShr, x, k16)
         } else {
             x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        })
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
@@ -10360,6 +10366,8 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let native = super::native_f16() && !v.clamp
+            && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "fmac_f16");
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -10369,6 +10377,20 @@ impl<'a> Lower<'a> {
                 } else {
                     self.packed_src(inst, k, high, float)?
                 };
+                if native {
+                    let i16t = self.s.m.int(16);
+                    let half = self.s.m.half();
+                    let mut h = self.s.m.cast(c, Cast::Trunc, h, i16t);
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let sign = self.s.m.int_const(i16t, i64::from(i16::MIN));
+                        h = self.s.m.bin(c, Bin::Xor, h, sign);
+                    }
+                    xs.push(self.s.m.cast(c, Cast::Bitcast, h, half));
+                    continue;
+                }
+                let mask = self.s.m.i32(0xFFFF);
+                let h = self.s.m.bin(c, Bin::And, h, mask);
                 if float {
                     let mut f = self
                         .s
@@ -10382,6 +10404,18 @@ impl<'a> Lower<'a> {
                 } else {
                     xs.push(h);
                 }
+            }
+            if native {
+                let value = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    _ => {
+                        let half = self.s.m.half();
+                        self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &xs)
+                    }
+                };
+                halves.push(self.half_bits(value));
+                continue;
             }
             let r = if float {
                 let mut f = match op {

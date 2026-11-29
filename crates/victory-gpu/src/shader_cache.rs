@@ -149,6 +149,9 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if victory_shader::emit::native_f16() {
+        hash.update(b"VICTORY_NATIVE_F16=1");
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

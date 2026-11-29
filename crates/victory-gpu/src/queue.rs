@@ -338,7 +338,7 @@ pub(crate) fn release_held(all: bool) {
                     None => break,
                     Some(&Held::Wait(fence, value))
                         if (!all || crate::host::async_compute_active())
-                            && crate::fence::completed(fence as This) < value =>
+                            && !crate::fence::queue_wait_ready(fence as This, value) =>
                     {
                         break;
                     }
@@ -796,7 +796,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
+            let behind = !held.is_empty() || !crate::fence::queue_wait_ready(fence, value);
             if behind && waits() {
                 held.push(Held::Wait(fence as usize, value));
             }

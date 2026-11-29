@@ -990,7 +990,11 @@ fn create() -> windows::core::Result<Host> {
                 }
                 if let Ok(d2) = l.cast::<ID3D12Debug2>() {
                     d2.SetGPUBasedValidationFlags(
-                        D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
+                        if cfg!(test) {
+                            D3D12_GPU_BASED_VALIDATION_FLAGS_NONE
+                        } else {
+                            D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING
+                        },
                     );
                 }
                 tracing::info!("GPU-based validation on");
@@ -1067,6 +1071,11 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native_f16 = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut options4).cast(), size_of_val(&options4) as u32,
+        ).is_ok() && options4.Native16BitShaderOpsSupported.as_bool();
+        victory_shader::emit::set_native_f16_supported(native_f16);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1782,7 +1791,7 @@ fn record_plane_pass(
 /// host copies as they are; or, for the twin of a stencil plane, that plane
 /// alone, through the twin's buffer.
 fn record_twin_copy(
-    list: &ID3D12GraphicsCommandList,
+    record: impl FnOnce(&dyn Fn(&ID3D12GraphicsCommandList)),
     depth: &ID3D12Resource,
     twin: &crate::resource::Twin,
     colour: bool,
@@ -1804,7 +1813,7 @@ fn record_twin_copy(
     }
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
-        unsafe { list.CopyResource(to, from) };
+        record(&|list| unsafe { list.CopyResource(to, from) });
         return;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
@@ -1854,7 +1863,7 @@ fn record_twin_copy(
     );
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
-    unsafe {
+    record(&|list| unsafe {
         list.ResourceBarrier(&[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
@@ -1866,7 +1875,7 @@ fn record_twin_copy(
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
-    }
+    });
 }
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
@@ -4576,7 +4585,6 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         if !dirty.is_empty() {
-            self.before_direct_maintenance();
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4694,7 +4702,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.send_direct_maintenance(&[Some(list.cast()?)])?;
                     Ok(())
                 })()
             };
@@ -5056,10 +5064,11 @@ impl Host {
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
                     if let Some(compute) = &self.compute {
-                        compute.before_copy_readback(queue)?;
+                        compute.copy_readback(&self.queue, queue, &lists, &fence, sent)?;
+                    } else {
+                        queue.ExecuteCommandLists(&lists);
+                        queue.Signal(&fence, sent)?;
                     }
-                    queue.ExecuteCommandLists(&lists);
-                    queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
@@ -5070,8 +5079,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.before_direct_maintenance();
-                self.queue.ExecuteCommandLists(&lists);
+                self.send_direct_maintenance(&lists)?;
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -5414,10 +5422,14 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let point = self.send_direct_maintenance(&[Some(list.cast()?)])?;
                     self.card_sent();
                     *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    if let Some(point) = point {
+                        self.compute.as_ref().unwrap().retire(point, &self.fence, *submitted)?;
+                    } else {
+                        self.queue.Signal(&self.fence, *submitted)?;
+                    }
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -5500,11 +5512,24 @@ impl Host {
         let _ = self.submit(runs, &[], false, title);
     }
 
-    fn before_direct_maintenance(&self) {
-        if let Some(compute) = &self.compute
-            && let Err(error) = compute.before_direct_maintenance(&self.queue)
-        {
-            fail(format_args!("ordering direct maintenance after compute failed ({error})"));
+    fn send_direct_maintenance(
+        &self, lists: &[Option<ID3D12CommandList>],
+    ) -> windows::core::Result<Option<async_compute::Point>> {
+        if let Some(compute) = &self.compute {
+            return compute.send(&self.queue, async_compute::Engine::Direct, 0, None, true, lists).map(Some);
+        }
+        // SAFETY: the caller supplies closed Direct command lists.
+        unsafe { self.queue.ExecuteCommandLists(lists) };
+        Ok(None)
+    }
+
+    pub(crate) fn direct_operation(&self, operation: impl FnOnce()) {
+        if let Some(compute) = &self.compute {
+            if let Err(error) = compute.direct_operation(&self.queue, operation) {
+                fail(format_args!("ordering DIRECT queue operation failed ({error})"));
+            }
+        } else {
+            operation();
         }
     }
 
@@ -5521,10 +5546,8 @@ impl Host {
                 let stop = (start + 1..end)
                     .find(|&i| engines[i].0 != engine)
                     .unwrap_or(end);
-                if engines[start..stop].iter().any(|&(_, maintenance)| maintenance) {
-                    compute.before_direct_maintenance(&self.queue)?;
-                }
-                before = Some(compute.send(&self.queue, engine, title, before, &lists[start..stop])?);
+                let shared = engines[start..stop].iter().any(|&(_, shared)| shared);
+                before = Some(compute.send(&self.queue, engine, title, before, shared, &lists[start..stop])?);
                 start = stop;
             }
         }
@@ -6105,17 +6128,29 @@ impl Host {
                 },
             ));
             let own_list = _run == 0 && own.is_some();
-            let compute = (title_compute && !own_list).then(|| list.list.compute_list()).flatten();
-            if let Some((list, dispatches)) = compute {
+            let compute = (title_compute && !own_list).then(|| {
+                let recording = list.list.compute_list()?;
+                let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((first, last, _)) = states.values().find(|(first, last, _)| {
+                    !rec::compute_states(D3D12_RESOURCE_STATES((first | last) as i32))
+                }) {
+                    return Err(format!("tracked texture state {first:#x} -> {last:#x}"));
+                }
+                Ok(recording)
+            });
+            if let Some(Ok((list, dispatches))) = compute {
                 lists.push(Some(list));
-                engines.push((async_compute::Engine::Compute, false));
+                engines.push((async_compute::Engine::Compute, true));
                 compute_lists += 1;
                 compute_dispatches += dispatches;
             } else {
                 lists.push(list.list.direct().cast().ok());
                 if enabled {
-                    engines.push((async_compute::Engine::Direct, own_list || title == 0));
-                    fallback_lists += u64::from(title_compute && !own_list);
+                    engines.push((async_compute::Engine::Direct, true));
+                    if let Some(Err(reason)) = compute {
+                        async_compute::fallback(reason);
+                        fallback_lists += 1;
+                    }
                 }
             }
         }
@@ -6179,7 +6214,7 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Compare));
             lists.push(Some(check));
             if enabled {
-                engines.push((async_compute::Engine::Direct, false));
+                engines.push((async_compute::Engine::Direct, true));
             }
         }
         {
@@ -6969,19 +7004,19 @@ impl HostList {
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
+    /// list: the host texture, old state and resolved new state, if changed.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
     pub(crate) fn transition(
         &self,
         resource: crate::object::This,
         wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
+    ) -> Option<(&'static ID3D12Resource, u32, u32)> {
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = self.texture_access(&copy, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -6994,7 +7029,7 @@ impl HostList {
                 if before != wanted {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                (before != wanted).then_some((texture, before, wanted))
             }
         }
     }
@@ -7004,7 +7039,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = self.texture_access(copy, wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -7027,6 +7062,19 @@ impl HostList {
             // SAFETY: an open list and a live texture.
             unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
+    }
+
+    fn texture_access(&self, copy: &crate::resource::HostTexture, wanted: u32) -> u32 {
+        const NON_PIXEL: u32 = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+        const PIXEL: u32 = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
+        // The regular binding path requests both SRV bits. A compute
+        // recording needs only NON_PIXEL, including for settled twins.
+        let wanted = if wanted == NON_PIXEL | PIXEL && self.list.compute_candidate() {
+            NON_PIXEL
+        } else {
+            wanted
+        };
+        legal_for(copy.flags(), wanted)
     }
 
     /// A use of title texture `resource` about to be recorded, if it is a
@@ -7153,7 +7201,7 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
-        record_twin_copy(&self.list, &depth.texture, twin, colour);
+        record_twin_copy(|record| self.list.record_copy(record), &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
@@ -7399,7 +7447,7 @@ impl HostList {
                     list.ResourceBarrier(&aliasing);
                 }
                 for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                    record_twin_copy(|record| record(list), &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
                     upload.record(self, list);
@@ -7775,12 +7823,12 @@ impl HostList {
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
-    /// the list can zero them itself (`WriteBufferImmediate`).
+    /// the list can zero them itself.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list.direct().cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -7790,15 +7838,21 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        const BYTES: u64 = 5 * 4;
+        static COMPUTE_ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        let zeros = if self.list.compute_candidate() {
+            COMPUTE_ZEROS.get_or_init(|| {
+                let (buffer, mapped) = host()?.upload_buffer(BYTES)?;
+                // SAFETY: the upload buffer has BYTES of mapped storage.
+                unsafe { mapped.cast::<u8>().write_bytes(0, BYTES as usize) };
+                Some(buffer)
+            }).as_ref()
+        } else {
+            None
+        };
+        let Ok(list2) = self.list.direct().cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -7807,7 +7861,17 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            if let Some(zeros) = zeros {
+                self.list.CopyBufferRegion(card, 0, zeros, 0, BYTES);
+            } else {
+                self.list.direct_only(|| "indirect budget upload allocation failed".into());
+                let at = card.GetGPUVirtualAddress();
+                let writes = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: at + offset,
+                    Value: 0,
+                });
+                list2.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None);
+            }
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
