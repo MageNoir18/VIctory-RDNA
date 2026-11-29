@@ -1520,12 +1520,58 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
+/// Whether [`Shadow::take`] tells the snapshots and the card's dirty list
+/// once per run instead of once per page (`VICTORY_TAKE_BATCH=0`: per page).
+fn take_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// The longest run [`Shadow::take`] reads from title memory in one go.
+const BULK_READ: usize = 1 << 20;
+
+/// Adds `(from, to)` to `runs`, joined with the last one where they touch.
+fn push_run(runs: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
+    if from >= to {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+        _ => runs.push((from, to)),
+    }
+}
+
+#[cfg(test)]
+mod push_run_tests {
+    #[test]
+    fn touching_runs_join_and_apart_ones_stay_apart() {
+        let mut runs = Vec::new();
+        super::push_run(&mut runs, (0, 4096));
+        super::push_run(&mut runs, (4096, 8192));
+        super::push_run(&mut runs, (8200, 8300));
+        super::push_run(&mut runs, (8300, 8300));
+        super::push_run(&mut runs, (8250, 9000));
+        assert_eq!(runs, [(0, 8192), (8200, 9000)]);
+    }
+}
+
 /// With `VICTORY_SUBMIT_PROFILE=1`, of the watched refreshes
 /// ([`Shadow::update_free`]): ns asking which pages were written
 /// (`crate::watch::writes`), ns looking at the guards, ns copying the stale
 /// pages (`copy_stale`); refreshes, bytes they looked over, pages found
 /// written. Taken by [`refresh_split`].
 static REFRESH_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// With `VICTORY_SUBMIT_PROFILE=1`, of [`Shadow::copy_stale`]: ns waiting for
+/// the copy's page record, ns walking the pages, ns asking which parts of
+/// pages were written (`by_parts`), ns copying (`take_all`); runs copied,
+/// their bytes. Taken by [`stale_split`].
+static STALE_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`STALE_SPLIT`] since the last call, emptied.
+pub(crate) fn stale_split() -> [u64; 6] {
+    STALE_SPLIT.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
 
 /// [`REFRESH_SPLIT`] since the last call, emptied.
 pub(crate) fn refresh_split() -> [u64; 6] {
@@ -1581,7 +1627,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    in_wide_job(job);
                 }
             });
         }
@@ -1589,10 +1635,35 @@ fn workers() -> &'static Workers {
     workers
 }
 
+thread_local! {
+    /// Whether this thread is running a job of [`wide`]'s.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a job of [`wide`]'s, noted as one ([`IN_WIDE`]).
+fn in_wide_job(job: Job) {
+    let was = IN_WIDE.replace(true);
+    job();
+    IN_WIDE.set(was);
+}
+
+/// Whether a job of [`wide`]'s queues work it spreads (`VICTORY_WIDE_NESTED=1`)
+/// instead of doing it itself.
+fn wide_nested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_NESTED").is_some_and(|v| v == "1"))
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    // A job of the pool's own that spreads work of its own (a refresh's
+    // copies, [`Shadow::take_all`]) does it itself: queued behind the
+    // others, it took the queue's next job meanwhile (another buffer's whole
+    // refresh) and then waited for its own (run t47: "copying" 35 ms of the
+    // workers' time for 44 MB a frame). `VICTORY_WIDE_NESTED=1`: queued, as
+    // before.
+    if jobs.len() < 2 || IN_WIDE.get() && !wide_nested() {
         for job in jobs {
             job();
         }
@@ -1622,7 +1693,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                in_wide_job(job)
             }
             None => break,
         }
@@ -4242,8 +4313,14 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let profile = crate::host::submit_profile().then(std::time::Instant::now);
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
+        let locked = profile.map(|began| {
+            let now = std::time::Instant::now();
+            STALE_SPLIT[0].fetch_add((now - began).as_nanos() as u64, Ordering::Relaxed);
+            now
+        });
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
         // of the heap's buffer views alone two ends for each of 4,400
@@ -4308,8 +4385,23 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        let walked = locked.map(|locked| {
+            let now = std::time::Instant::now();
+            STALE_SPLIT[1].fetch_add((now - locked).as_nanos() as u64, Ordering::Relaxed);
+            now
+        });
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let parted = walked.map(|walked| {
+            let now = std::time::Instant::now();
+            STALE_SPLIT[2].fetch_add((now - walked).as_nanos() as u64, Ordering::Relaxed);
+            STALE_SPLIT[4].fetch_add(runs.len() as u64, Ordering::Relaxed);
+            STALE_SPLIT[5].fetch_add(runs.iter().map(|r| (r.1 - r.0) as u64).sum(), Ordering::Relaxed);
+            now
+        });
         let bytes = self.take_all(runs);
+        if let Some(parted) = parted {
+            STALE_SPLIT[3].fetch_add(parted.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             copied.ranged[0] = (from, to, now);
@@ -4328,6 +4420,30 @@ impl Shadow {
         const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
+            // Plain copies (no compare, no landing): the bytes run by run,
+            // then the snapshots and the card's dirty list told once. A
+            // refresh of a few written pages is cut into hundreds of runs of
+            // their written parts (`by_parts`), and each run took both locks
+            // of this copy, which the workers refreshing the copy's other
+            // ranges wanted too (run t45: 38 ms of the workers' time a frame
+            // for 14,000 pages). `VICTORY_TAKE_BATCH=0`: a run at a time.
+            let plain = take_batch()
+                && runs.len() > 1
+                && !(self.carded()
+                    && (crate::host::upcheck::on()
+                        || self.changes_only.load(Ordering::Relaxed)
+                        || send_changed()
+                        || self.landing.load(Ordering::Acquire) && land_echo()));
+            if plain {
+                for &(from, to, _) in &runs {
+                    self.copy_bytes(from, to);
+                }
+                let start = self.start as usize;
+                let offsets = || runs.iter().map(|&(a, b, _)| (a - start, b - start));
+                self.changed_ranges(offsets());
+                self.card_changed_runs(offsets());
+                return bytes;
+            }
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -4499,15 +4615,37 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        // The snapshots and the card's dirty list are told once for the whole
+        // run, after its bytes are in: told page by page, each page took both
+        // locks of this copy, which the refresh workers of its other parts
+        // wanted too (run t45: 38 ms of the workers' time for 14,000 pages a
+        // frame, 2.6 us a page, and more with more workers, run t44).
+        // `VICTORY_TAKE_BATCH=0`: page by page, as before.
+        let batch = take_batch();
+        let (mut changed, mut card_runs): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
         TITLE.with_borrow_mut(|(title, runs)| {
-            title.resize(PAGE, 0);
+            // One read of the whole run where it is short enough and all
+            // there; page by page (absent pages as zeros) otherwise.
+            let total = to - from;
+            let bulk = batch && total <= BULK_READ && {
+                title.resize(total.max(PAGE), 0);
+                crate::host::read_into(from as *const u8, &mut title[..total])
+            };
+            if !bulk {
+                title.resize(PAGE.max(title.len()), 0);
+            }
             let mut at = from;
             let (mut unchanged, mut sent, mut dirty_runs) = (0, 0, 0);
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let title = if bulk {
+                    &mut title[at - from..at - from + n]
+                } else {
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    title
+                };
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -4517,18 +4655,30 @@ impl Shadow {
                 let offset = at - start;
                 let (bytes, count) = if whole {
                     held.copy_from_slice(title);
-                    self.changed(offset, offset + n);
-                    self.card_changed(offset, offset + n);
+                    if batch {
+                        push_run(&mut changed, (offset, offset + n));
+                        push_run(&mut card_runs, (offset, offset + n));
+                    } else {
+                        self.changed(offset, offset + n);
+                        self.card_changed(offset, offset + n);
+                    }
                     (n, 1)
                 } else {
                     // Compare and update the CPU staging copy in one pass.
                     // These bytes are disjoint from other refresh workers.
                     word_runs_put_into(at, title, held, runs);
                     if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
-                        // At most one title page. Invalidate the snapshots
-                        // covering its changed runs with one lock acquisition.
-                        self.changed(offset + first, offset + last + len);
-                        self.card_changed_runs(runs.iter().map(|&(a, len)| (offset + a, offset + a + len)));
+                        if batch {
+                            push_run(&mut changed, (offset + first, offset + last + len));
+                            for &(a, len) in runs.iter() {
+                                push_run(&mut card_runs, (offset + a, offset + a + len));
+                            }
+                        } else {
+                            // At most one title page. Invalidate the snapshots
+                            // covering its changed runs with one lock acquisition.
+                            self.changed(offset + first, offset + last + len);
+                            self.card_changed_runs(runs.iter().map(|&(a, len)| (offset + a, offset + a + len)));
+                        }
                     }
                     (runs.iter().map(|r| r.1).sum(), runs.len())
                 };
@@ -4546,6 +4696,12 @@ impl Shadow {
                 counter.fetch_add(total as u64, Ordering::Relaxed);
             }
         });
+        if !changed.is_empty() {
+            self.changed_ranges(changed.into_iter());
+        }
+        if !card_runs.is_empty() {
+            self.card_changed_runs(card_runs.into_iter());
+        }
         to - from
     }
 

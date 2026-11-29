@@ -2973,7 +2973,7 @@ impl State {
         // In the world, a few milliseconds ([`world_stage_ms`]), unless a
         // time was asked for.
         let world = asked_span.is_none() && world_stage_ms() > 0 && world_frame(frame);
-        let span = std::time::Duration::from_millis(if world { world_stage_ms() } else { asked_span.unwrap_or(250) });
+        let span = std::time::Duration::from_millis(if world { world_span_ms(world_stage_ms(), census[0]) } else { asked_span.unwrap_or(250) });
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget. (In the
@@ -5887,6 +5887,23 @@ pub(crate) fn world_stage_ms() -> u64 {
     })
 }
 
+/// The world's time for a pass with `waiting` slots due ([`world_stage_ms`]
+/// for a short queue): a millisecond more for every 2,048 waiting, up to
+/// `VICTORY_TEXTURE_WORLD_MAX_MS` (8 if not given). At 3 ms the queue stood
+/// at 5,000-29,000 slots through run t47 and areas filled in slowly; a long
+/// queue now drains faster, a short one costs the frame no more than before.
+fn world_span_ms(base: u64, waiting: u64) -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MAX.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_WORLD_MAX_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
+    });
+    world_span_for(base, waiting, most)
+}
+
+fn world_span_for(base: u64, waiting: u64, most: u64) -> u64 {
+    (base + waiting / 2048).min(most.max(base))
+}
+
 /// Draws a frame from which it counts as one of the world
 /// (`VICTORY_TEXTURE_WORLD_DRAWS`, 1000 if not given). Loading screens and
 /// menus draw tens.
@@ -6041,6 +6058,17 @@ mod tests {
         state.set_heaps(&[]);
         assert_eq!(state.table_bindings[0][2].plan, 0);
         assert_eq!(state.table_bindings[1][0].plan, 0);
+    }
+
+    #[test]
+    fn a_long_texture_queue_gets_more_time_up_to_the_ceiling() {
+        use super::world_span_for;
+        assert_eq!(world_span_for(3, 0, 8), 3);
+        assert_eq!(world_span_for(3, 2047, 8), 3);
+        assert_eq!(world_span_for(3, 6144, 8), 6);
+        assert_eq!(world_span_for(3, 29_000, 8), 8);
+        // A ceiling under the base keeps the base.
+        assert_eq!(world_span_for(3, 29_000, 2), 3);
     }
 
     #[test]

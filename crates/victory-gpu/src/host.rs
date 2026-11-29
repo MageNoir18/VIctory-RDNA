@@ -10249,6 +10249,15 @@ impl Meter {
                     stale / 1e6,
                     looked / 1048576.0
                 );
+                let [lock, walk, parts, take, runs, bytes] = crate::shadow::stale_split().map(|n| n as f64 / frames);
+                tracing::info!(
+                    "copying the stale pages per frame (summed worker elapsed): waiting for the page record {:.2} ms, walking the pages {:.2}, asking the written parts {:.2}, copying {:.2}; {runs:.0} runs, {:.1} MiB",
+                    lock / 1e6,
+                    walk / 1e6,
+                    parts / 1e6,
+                    take / 1e6,
+                    bytes / 1048576.0
+                );
                 let [envelope, scheduled, split, copied] =
                     FRONT_RANGES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::info!(
