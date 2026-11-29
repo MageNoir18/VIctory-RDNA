@@ -238,6 +238,87 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    // `VICTORY_FULLSCREEN=1`: the title's top-level window starts borderless
+    // over its whole monitor (F11 switches back and forth either way).
+    // SAFETY: a window handle this thread just created.
+    let top_level = unsafe { wm::GetParent(hwnd) }.is_null();
+    if top_level && std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "1") {
+        toggle_borderless(hwnd);
+    }
+}
+
+/// F11: the key that switches the title's window between a window and
+/// borderless fullscreen.
+const VK_F11: usize = 0x7A;
+
+/// A window's style and place before it went borderless, to go back to.
+struct Windowed {
+    hwnd: usize,
+    style: isize,
+    ex_style: isize,
+    rect: RECT,
+}
+
+static WINDOWED: Mutex<Vec<Windowed>> = Mutex::new(Vec::new());
+
+/// Switches `hwnd` between its own window and a borderless one covering its
+/// whole monitor (what AMD Fluid Motion Frames needs; the swap chain
+/// stretches to the window as it did to a fitted one). The title is not
+/// told: what it renders keeps its size.
+fn toggle_borderless(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain calls on a live window of this process, with structures
+    // of the sizes the calls expect.
+    unsafe {
+        if let Some(at) = saved.iter().position(|w| w.hwnd == hwnd as usize) {
+            let back = saved.swap_remove(at);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, back.style);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, back.ex_style);
+            let r = back.rect;
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                wm::SWP_NOZORDER | wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+            );
+            tracing::info!("title window back to a window (F11)");
+            return;
+        }
+        let mut rect = RECT::default();
+        wm::GetWindowRect(hwnd, &mut rect);
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+        let ex_style = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            tracing::warn!("no monitor found for the title window: F11 does nothing");
+            return;
+        }
+        saved.push(Windowed { hwnd: hwnd as usize, style, ex_style, rect });
+        let frame = (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX | wm::WS_SYSMENU) as isize;
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (style & !frame) | wm::WS_POPUP as isize);
+        let edges = (wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE) as isize;
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, ex_style & !edges);
+        let m = info.rcMonitor;
+        wm::SetWindowPos(
+            hwnd,
+            wm::HWND_TOP,
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+        tracing::info!(
+            width = m.right - m.left,
+            height = m.bottom - m.top,
+            "title window borderless over its monitor (F11 or VICTORY_FULLSCREEN=1)"
+        );
+    }
 }
 
 extern "system" fn window_proc(
@@ -259,6 +340,17 @@ extern "system" fn window_proc(
     // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    // F11 (a fresh press, not a repeat): window or borderless fullscreen.
+    // The title has no use for it: it is not passed on.
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN) && wparam == VK_F11 {
+        if lparam & (1 << 30) == 0 {
+            toggle_borderless(hwnd);
+        }
+        return 0;
+    }
+    if (message == wm::WM_KEYUP || message == wm::WM_SYSKEYUP) && wparam == VK_F11 {
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
@@ -618,5 +710,49 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+    #[test]
+    fn f11_goes_borderless_over_the_monitor_and_back() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("f11"),
+            wm::WS_OVERLAPPEDWINDOW,
+            40,
+            40,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread: each message is handled
+        // before SendMessageW returns.
+        unsafe {
+            let mut before = RECT::default();
+            wm::GetWindowRect(hwnd, &mut before);
+            let press = |repeat: bool| {
+                wm::SendMessageW(hwnd, wm::WM_KEYDOWN, VK_F11, if repeat { 1 << 30 } else { 1 });
+            };
+            press(false);
+            let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+            assert_eq!(style & wm::WS_CAPTION, 0, "no title bar while borderless");
+            assert_ne!(style & wm::WS_POPUP, 0);
+            let mut full = RECT::default();
+            wm::GetWindowRect(hwnd, &mut full);
+            assert!(full.right - full.left >= before.right - before.left);
+            // A held key does not switch back.
+            press(true);
+            assert_eq!(wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CAPTION, 0);
+            press(false);
+            let mut after = RECT::default();
+            wm::GetWindowRect(hwnd, &mut after);
+            assert_ne!(wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CAPTION, 0);
+            assert_eq!((after.left, after.top, after.right, after.bottom), (before.left, before.top, before.right, before.bottom));
+            wm::DestroyWindow(hwnd);
+        }
     }
 }

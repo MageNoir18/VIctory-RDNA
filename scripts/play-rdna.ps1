@@ -26,6 +26,7 @@ param(
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$Fullscreen,
     [int]$Fps = 0,
     [ValidateSet('', 'quality', 'balanced', 'performance')][string]$Fsr4K = '',
     [string]$Output = '',
@@ -133,6 +134,11 @@ $settings = [ordered]@{}
 $variant = if ($Safe) { $preset.safe } else { $preset.fast }
 foreach ($entry in (@($preset.base.PSObject.Properties) + @($variant.PSObject.Properties))) {
     $settings[$entry.Name] = $entry.Value
+}
+
+if ($Fullscreen) {
+    # Borderless over the whole monitor from the start; F11 switches back and forth.
+    $settings['VICTORY_FULLSCREEN'] = '1'
 }
 
 if ($RayTracing) {

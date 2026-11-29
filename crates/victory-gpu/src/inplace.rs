@@ -204,6 +204,17 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
+/// For the runtime, before the title's own `VirtualFree` or `VirtualProtect`
+/// of `[at, at + len)` (the caller gives a whole allocation's span for a
+/// release of size 0): heaps of renderer port 1B opened on the title's own
+/// private pages there are let go first, waiting (up to two seconds) for
+/// the card and the lists that held them (`crate::port::release_pins`).
+/// Returns at once where none is. False if one still stands: the title's
+/// call may then be refused.
+pub fn title_memory_releasing(at: usize, len: usize) -> bool {
+    crate::port::release_pins(at as u64, len as u64, std::time::Duration::from_secs(2))
+}
+
 /// The line of what is in place, every ten seconds while [`level`] is on.
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);

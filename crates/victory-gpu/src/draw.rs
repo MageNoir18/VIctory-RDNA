@@ -4239,7 +4239,13 @@ impl State {
             let (word, bit) = table_bit(g);
             let writes = plan.uavs[word] & bit != 0;
             let once = ready_once() && selected.is_empty() && !writes;
-            let share = share_tables() && group.indexed.is_empty() && !writes && n <= 64;
+            // (With [`share_wide`], tables a shader indexes and larger ones
+            // too: what a snapshot holds is every record of the table, made
+            // the same whatever the index picks; what a draw picks is made
+            // ready by the draw, below, as for a table of its own.)
+            let share = share_tables()
+                && !writes
+                && if share_wide() { n <= 256 } else { group.indexed.is_empty() && n <= 64 };
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             if share && !self.fresh_tables.contains_key(&key)
                 && let Some(shared) = shared_tables((host.heap.as_raw() as usize, key), |tables| {
@@ -4252,7 +4258,7 @@ impl State {
                         let k = i as u32;
                         host.slot_tabled(title + k);
                         if matches!(entry.backing, SharedBacking::Texture(..)) {
-                            let read = group.entry(k).is_some();
+                            let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
                             host.texture_slot_tabled(title + k, read);
                             if read {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
@@ -5403,7 +5409,15 @@ fn shared_tables<T>(key: SharedKey, visit: impl FnOnce(&mut SharedTables) -> T) 
     let mut shard = SHARDS[(key.1.2 as usize) % SHARDS.len()].lock().unwrap_or_else(|e| e.into_inner());
     let (old, tables) = shard.get_or_insert_with(Default::default);
     if *old != frame {
-        tables.clear();
+        // A table some list still holds is shared into the next frames too
+        // ([`tables_kept`]: `SharedTable::matches` looks at each of its
+        // records): the title binds the same tables frame after frame, and
+        // each frame made all of them again.
+        if tables_kept() {
+            tables.retain(|_, shared| shared.strong_count() > 0);
+        } else {
+            tables.clear();
+        }
         *old = frame;
     }
     visit(tables)
@@ -5424,6 +5438,15 @@ fn tables_kept() -> bool {
 /// have none to lose.
 fn table_alive(table: u64, n: u32) -> bool {
     (0..u64::from(n)).all(|k| crate::descriptor::record_at(table + k * 32).is_none_or(crate::descriptor::record_alive))
+}
+
+/// Whether descriptor table snapshots are shared between lists and frames
+/// for tables a shader indexes and tables of up to 256 slots
+/// (`VICTORY_SHARE_WIDE=0`: only tables of up to 64 slots that no shader
+/// indexes, as before). Each such table seen by another list was made
+/// again there: every view made with the host, slot by slot.
+fn share_wide() -> bool {
+    crate::toggled!("VICTORY_SHARE_WIDE")
 }
 
 fn share_tables() -> bool {

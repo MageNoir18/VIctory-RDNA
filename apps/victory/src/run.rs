@@ -80,7 +80,16 @@ pub fn run(
             .with_context(|| format!("loading FSR 4.1.2 from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        // The size of the screen it is told of is the output's: 3840x2160,
+        // or what `VICTORY_OUTPUT` asks for (2560x1440 for a 1440p screen,
+        // patched in below).
+        let output = victory_loader::resolution::asked_output().unwrap_or((3840, 2160));
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", output.0, output.1)) };
+        tracing::info!(
+            output = ?[output.0, output.1],
+            render = ?preset.render_size_for(output),
+            "FSR output size (VICTORY_OUTPUT; 3840x2160 without it)"
+        );
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
@@ -245,6 +254,13 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
+    // With FSR 4 only the output size: FSR sets the render size from it.
+    #[cfg(windows)]
+    if execute && fsr.is_some() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: as above.
+        unsafe { victory_loader::resolution::apply_output_only(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

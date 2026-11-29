@@ -289,6 +289,33 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+/// Only the output size `VICTORY_OUTPUT` asks for (with the pool check its
+/// size needs), for a run whose render size and upscaler are set otherwise:
+/// FSR 4 (`VICTORY_FSR_4K`) renders a fraction of the output whatever it
+/// is, and at 2560x1440 does not make and scale down a 3840x2160 picture
+/// that a 1440p screen shows smaller anyway. Nothing if no size is asked
+/// or it is 3840x2160 (the stock size).
+///
+/// # Safety
+///
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_output_only(base: usize, size: usize) -> Option<(u32, u32)> {
+    let (w, h) = asked_output().filter(|&s| s != (3840, 2160))?;
+    for (site, code) in [(&OUTPUT, output_code(w, h)), (&POOL_CHECK, pool_check_code())] {
+        // SAFETY: the caller's promise.
+        let done = unsafe { write(base, size, site, &code) };
+        let offset = format!("{:#x}", site.at);
+        match done {
+            Patched::Done => tracing::info!(site = %offset, what = site.what, value = format!("{w}x{h}"), "resolution: patched (FSR output)"),
+            Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes there are not the ones expected (another build?)"),
+            Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
+        }
+        println!("resolution: {} ({w}x{h}, FSR output) at title+{offset}: {done:?}", site.what);
+    }
+    Some((w, h))
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///

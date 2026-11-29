@@ -62,7 +62,12 @@ impl FsrPreset {
     }
 
     pub(super) fn render_size(self) -> [u32; 2] {
-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
+        self.render_size_for((3840, 2160))
+    }
+
+    /// The size the title renders at for an output of `output`.
+    pub(super) fn render_size_for(self, output: (u32, u32)) -> [u32; 2] {
+        [output.0 as f32, output.1 as f32].map(|size| (size * self.render_scale()) as u32)
     }
 }
 
@@ -135,8 +140,7 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         preset = preset.name(),
         quality = preset.mode(),
         expected_render = ?preset.render_size(),
-        output = ?[3840, 2160],
-        "Selected Series X FSR with the stock 4K frontend"
+        "Selected Series X FSR with the stock 4K frontend (output size: VICTORY_OUTPUT, 3840x2160 without it)"
     );
     Ok(())
 }
@@ -157,6 +161,14 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_1440p_output_renders_its_own_fraction() {
+        assert_eq!(FsrPreset::Performance.render_size_for((2560, 1440)), [1280, 720]);
+        assert_eq!(FsrPreset::Quality.render_size_for((2560, 1440)), [1706, 960]);
+        assert_eq!(FsrPreset::Balanced.render_size_for((2560, 1440)), [1505, 847]);
+        assert_eq!(FsrPreset::Performance.render_size(), [1920, 1080]);
+    }
 
     #[test]
     fn fsr_presets_leave_the_stock_scanout_and_settings_viewport() {

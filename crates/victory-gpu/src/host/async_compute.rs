@@ -12,6 +12,33 @@ pub(crate) fn requested() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_ASYNC_COMPUTE"))
 }
 
+/// Whether every submission waits for all the other engine was given
+/// (`VICTORY_ASYNC_COMPUTE_WAITS=all`, as before). Otherwise only what can
+/// depend on the other engine waits for it ([`Kind`]): the title's own work
+/// on its own fences and queues, and our work (uploads into host copies,
+/// steps done on the card, compares, maintenance) both ways.
+///
+/// With every submission waiting for the other engine, the two never ran
+/// side by side: run t32 had 28.5 such waits a frame, the card 32 % busy.
+pub(crate) fn waits_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os("VICTORY_ASYNC_COMPUTE_WAITS").is_some_and(|v| v == "all"))
+}
+
+/// What a run of lists sent to one engine is, for what it waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The title's: ordered after its own queue's earlier work and after
+    /// what its fences wait for, and after our work on the other engine
+    /// that it may read (uploads into host copies).
+    Title,
+    /// Ours (uploads, steps on the card, compares, maintenance): after all
+    /// the other engine was given, which may read or write what it writes.
+    Ours,
+    /// Timing and span markers: nothing more than their submission's order.
+    Marker,
+}
+
 pub(super) struct ComputeList {
     pub(super) list: ID3D12GraphicsCommandList,
     allocator: ID3D12CommandAllocator,
@@ -33,6 +60,8 @@ pub(super) enum Engine {
 struct Order {
     submitted: [u64; 2],
     waited: [u64; 2],
+    /// The last of our own work ([`Kind::Ours`]) given to each engine.
+    ours: [u64; 2],
     titles: HashMap<usize, Point>,
     waits: HashMap<usize, [u64; 2]>,
 }
@@ -150,7 +179,8 @@ impl Compute {
         };
         self.wait(direct, Engine::Direct, compute, &mut order)?;
         operation();
-        self.signal(direct, Engine::Direct, &mut order)?;
+        let point = self.signal(direct, Engine::Direct, &mut order)?;
+        order.ours[Engine::Direct as usize] = point.value;
         Ok(())
     }
 
@@ -160,7 +190,7 @@ impl Compute {
         engine: Engine,
         title: usize,
         before: Option<Point>,
-        shared: bool,
+        kind: Kind,
         lists: &[Option<ID3D12CommandList>],
     ) -> Result<Point> {
         let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,11 +202,22 @@ impl Compute {
             Engine::Direct => Engine::Compute,
             Engine::Compute => Engine::Direct,
         };
-        if shared {
-            // Dynamically indexed descriptors can name resources omitted by
-            // the title's per-list tracking. Preserve their submission order
-            // across engines, including translator-owned copies and barriers.
+        if waits_all() {
+            if kind != Kind::Marker {
+                // Dynamically indexed descriptors can name resources omitted by
+                // the title's per-list tracking. Preserve their submission order
+                // across engines, including translator-owned copies and barriers.
+                let point = Point { engine: source, value: order.submitted[source as usize] };
+                self.wait(target, engine, point, &mut order)?;
+            }
+        } else if kind == Kind::Ours {
+            // Our uploads and copies write host copies the other engine may
+            // still be reading or writing.
             let point = Point { engine: source, value: order.submitted[source as usize] };
+            self.wait(target, engine, point, &mut order)?;
+        } else if kind == Kind::Title && order.ours[source as usize] != 0 {
+            // What our work on the other engine uploaded may be read here.
+            let point = Point { engine: source, value: order.ours[source as usize] };
             self.wait(target, engine, point, &mut order)?;
         }
         if let Some(point) = before.or_else(|| order.titles.get(&title).copied()) {
@@ -188,6 +229,9 @@ impl Compute {
         // SAFETY: all lists are closed and have the target queue's type.
         unsafe { target.ExecuteCommandLists(lists) };
         let point = self.signal(target, engine, &mut order)?;
+        if kind == Kind::Ours {
+            order.ours[engine as usize] = point.value;
+        }
         if title != 0 {
             order.titles.insert(title, point);
             if order.titles.len() > 256 {
@@ -368,7 +412,7 @@ mod tests {
             producer.list.ResourceBarrier(&[transition(&texture, dst, src)]);
             producer.close();
             let producer_lists = [producer.list.direct().cast().ok()];
-            compute.send(&host.queue, Engine::Direct, 0, None, true, &producer_lists).unwrap();
+            compute.send(&host.queue, Engine::Direct, 0, None, Kind::Ours, &producer_lists).unwrap();
 
             let work = host.new_list().unwrap();
             work.list.set_title_kind(2);
@@ -396,7 +440,7 @@ mod tests {
             let (native, dispatches) = work.list.compute_list().expect("compute recording");
             assert_eq!(native.GetType(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
             assert_eq!(dispatches, 2);
-            compute.send(&host.queue, Engine::Compute, 3, None, true, &[Some(native)]).unwrap();
+            compute.send(&host.queue, Engine::Compute, 3, None, Kind::Title, &[Some(native)]).unwrap();
 
             let fallback = host.new_list().unwrap();
             fallback.list.set_title_kind(2);
@@ -406,7 +450,7 @@ mod tests {
             assert!(fallback.list.compute_list().unwrap_err().contains("async_compute.rs"));
             let list: ID3D12CommandList = fallback.list.direct().cast().unwrap();
             assert_eq!(list.GetType(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-            let point = compute.send(&host.queue, Engine::Direct, 2, None, true, &[Some(list)]).unwrap();
+            let point = compute.send(&host.queue, Engine::Direct, 2, None, Kind::Ours, &[Some(list)]).unwrap();
             compute.retire(point, &host.fence, 1).unwrap();
             host.fence.SetEventOnCompletion(1, host.event).unwrap();
             assert_eq!(WaitForSingleObject(host.event.0, 10_000), WAIT_OBJECT_0);
@@ -425,11 +469,11 @@ mod tests {
             let (native, _) = work.list.compute_list().expect("the compute pair can be reused");
             let gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             compute.queue.Wait(&gate, 1).unwrap();
-            let pending = compute.send(&host.queue, Engine::Compute, 3, None, true, &[Some(native)]).unwrap();
+            let pending = compute.send(&host.queue, Engine::Compute, 3, None, Kind::Title, &[Some(native)]).unwrap();
             let empty = host.new_list().unwrap();
             empty.close();
             let independently = compute.send(
-                &host.queue, Engine::Direct, 4, None, false, &[empty.list.direct().cast().ok()],
+                &host.queue, Engine::Direct, 4, None, Kind::Title, &[empty.list.direct().cast().ok()],
             ).unwrap();
             let direct_fence = &compute.fences[Engine::Direct as usize];
             direct_fence.SetEventOnCompletion(independently.value, host.event).unwrap();

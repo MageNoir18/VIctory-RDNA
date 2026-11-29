@@ -87,7 +87,101 @@ pub(crate) struct Region {
     heap: ID3D12Heap,
     // The heap must be released before its view is unmapped.
     high_view: Option<HighView>,
+    // Opened on the title's own private pages ([`pin_private`]): its
+    // bytes come off the budget when the heap is gone (after `heap`).
+    pin: Option<PinBytes>,
 }
+
+/// The budget a heap on the title's own pages holds ([`pin_private`]).
+struct PinBytes(u64);
+
+impl Drop for PinBytes {
+    fn drop(&mut self) {
+        HIGH_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Heaps opened on the title's own private pages, live or not yet let go:
+/// while one stands, the title cannot free, decommit or protect those pages
+/// ([`release_pins`]).
+static PINNED: Mutex<Vec<(u64, u64, Weak<Region>)>> = Mutex::new(Vec::new());
+
+/// Whether buffers [`high_only`] lists go in place on the title's own
+/// private pages, opened where the title has them, with the rest of their
+/// arena left as private memory the write watch tells of
+/// (`VICTORY_PORT_HIGH_ONLY` set, `VICTORY_PORT_HIGH_PRIVATE` not `1`).
+///
+/// With the arena backed by a section (`VICTORY_PORT_HIGH_PRIVATE=1`, run
+/// t37) the 3,556 high buffers left as copies could no longer be watched:
+/// guards stood in for the write watch, and the title's threads waited 35
+/// ms a frame on their lock. The arena is committed once and freed whole,
+/// so a heap over a listed buffer's own pages holds them safely; the title
+/// freeing or protecting them first lets the heap go ([`release_pins`]).
+fn pin_private() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| high_only().is_some() && std::env::var_os("VICTORY_PORT_HIGH_PRIVATE").is_none_or(|v| v != "1"))
+}
+
+/// Whether a heap opened on the title's own pages ([`pin_private`]) still
+/// holds any of `[at, at + len)` (`len` 0: only `at`'s page).
+pub(crate) fn pinned(at: u64, len: u64) -> bool {
+    let end = at.saturating_add(len.max(1));
+    let mut pins = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    pins.retain(|(_, _, region)| region.strong_count() != 0);
+    pins.iter().any(|&(start, stop, _)| start < end && at < stop)
+}
+
+/// The title is about to free, decommit or protect `[at, at + len)`: what is
+/// in place on its own pages there is let go, and this waits (at most
+/// `wait`) for the card and the lists that held it to be done with it, so
+/// that the heap is gone and the title's call can go through. False if a
+/// heap still stands there when the time is up (a host slot may still hold
+/// its buffer: the call is then likely to fail, as it would have).
+pub(crate) fn release_pins(at: u64, len: u64, wait: std::time::Duration) -> bool {
+    if !pinned(at, len) {
+        return true;
+    }
+    // Out of the regions and the tables; the shadows let go of them.
+    crate::inplace::title_memory_freeing(at as usize, len.max(1) as usize);
+    let began = std::time::Instant::now();
+    let mut rounds = 0u32;
+    loop {
+        reap_high_views();
+        if !pinned(at, len) {
+            PIN_RELEASES[0].fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                start = format_args!("{at:#x}"),
+                len,
+                waited_ms = began.elapsed().as_millis() as u64,
+                rounds,
+                "renderer port 1B: in-place pages let go before the title frees or protects them"
+            );
+            return true;
+        }
+        if began.elapsed() >= wait {
+            PIN_RELEASES[1].fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                start = format_args!("{at:#x}"),
+                len,
+                waited_ms = began.elapsed().as_millis() as u64,
+                "renderer port 1B: in-place pages still held when the title frees or protects them"
+            );
+            return false;
+        }
+        // What the title queued, then the flights: their lists let go of
+        // the buffer when they land.
+        crate::queue::before_sync();
+        crate::host::settle_for_present();
+        rounds += 1;
+        if rounds > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// Pages let go before the title freed or protected them, and pages still
+/// held when it did ([`release_pins`]), since the start.
+static PIN_RELEASES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Region {}
@@ -251,6 +345,90 @@ fn high_minimum() -> u64 {
     })
 }
 
+/// `VICTORY_PORT_HIGH_ONLY=<entry>,<entry>,...` (hex, `0x` optional): only
+/// the title buffers an entry names go in place above 4 GiB; every other
+/// high buffer keeps its copy in the card's memory. Unset: every eligible
+/// buffer, as before. An entry is
+/// - `0x<address>`: the buffer that begins there;
+/// - `+0x<offset>`: the buffer that begins that far into its allocation (the
+///   title's memory is not always at the same addresses: run t38 had every
+///   pool elsewhere, and none of five listed addresses was there);
+/// - `=0x<bytes>`: buffers of exactly that size.
+///
+/// In place, the card reads the title's pages in the PC's memory over the
+/// bus. With the whole private arena in place (runs t19, t20:
+/// `VICTORY_PORT_HIGH_PRIVATE=1`) the write-watch asking fell from 7.3 to
+/// 1.4 ms a frame and the card waited 0.4-5.6 ms instead of 34 for the
+/// title, but each draw took 7.4-9.6 us of the card instead of 5: buffers
+/// the card reads over and over are better copied. A list keeps in place
+/// only the buffers the CPU rewrites every frame (the frame line's "top
+/// copied buffers").
+fn high_only() -> Option<&'static [OnlyEntry]> {
+    static ONLY: OnceLock<Option<Vec<OnlyEntry>>> = OnceLock::new();
+    ONLY.get_or_init(|| {
+        let list = std::env::var("VICTORY_PORT_HIGH_ONLY").ok()?;
+        let parsed: Vec<OnlyEntry> = list.split([',', ';', ' ']).filter_map(OnlyEntry::parse).collect();
+        tracing::info!(entries = ?parsed, "renderer port 1B: only these high buffers in place (VICTORY_PORT_HIGH_ONLY)");
+        Some(parsed)
+    })
+    .as_deref()
+}
+
+/// One entry of [`high_only`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnlyEntry {
+    Address(u64),
+    Offset(u64),
+    Size(u64),
+}
+
+impl OnlyEntry {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+        match text.chars().next()? {
+            '+' => hex(&text[1..]).map(Self::Offset),
+            '=' => hex(&text[1..]).map(Self::Size),
+            _ => hex(text).map(Self::Address),
+        }
+    }
+
+    /// Whether this entry names the buffer `[start, start + len)` whose
+    /// allocation begins at `base` (`None`: not known).
+    fn names(self, start: u64, len: u64, base: Option<u64>) -> bool {
+        match self {
+            Self::Address(at) => at == start,
+            Self::Offset(offset) => base.is_some_and(|base| start.checked_sub(base) == Some(offset)),
+            Self::Size(bytes) => bytes == len,
+        }
+    }
+}
+
+/// Where the allocation holding `at` begins (`VirtualQuery`'s allocation base).
+fn allocation_base(at: u64) -> Option<u64> {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size; any address may be asked.
+    let found = unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    (found != 0 && !info.AllocationBase.is_null()).then_some(info.AllocationBase as u64)
+}
+
+/// Whether a high buffer `[start, start + len)` is one [`high_only`] lets in
+/// place (`base`: where its allocation begins, asked only for an offset).
+fn high_listed(start: u64, len: u64, only: Option<&[OnlyEntry]>, base: impl Fn() -> Option<u64>) -> bool {
+    let Some(only) = only else {
+        return true;
+    };
+    let mut known = None;
+    only.iter().any(|entry| {
+        let base = if matches!(entry, OnlyEntry::Offset(_)) { *known.get_or_insert_with(&base) } else { None };
+        entry.names(start, len, base)
+    })
+}
+
+/// High buffers left as copies because [`high_only`] does not list them.
+static HIGH_UNLISTED: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferUse {
     General,
@@ -314,6 +492,10 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool, card: bool, usage: B
         return None;
     }
     let limit = if start >= LOW { high_limit() } else { None };
+    if limit.is_some() && !high_listed(start, len, high_only(), || allocation_base(start)) {
+        HIGH_UNLISTED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     if limit.is_some() {
         let reason = excluded(len, usage, high_minimum())
             .or_else(|| {
@@ -410,6 +592,9 @@ fn place_in(device: &ID3D12Device, start: u64, len: u64, limit: Option<u64>) -> 
         ResourceRegion::attach(&buffer, &region, lease).map_err(|e| (6, format!("could not retain the region on its buffer: {e}")))?;
         spans.push((at, end, weak));
     }
+    if new && region.pin.is_some() {
+        PINNED.lock().unwrap_or_else(|e| e.into_inner()).push((region.start, region.end, Arc::downgrade(&region)));
+    }
     if new {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(region.end - region.start, Ordering::Relaxed);
@@ -433,6 +618,9 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64, budgeted: bool) -> Resu
     let (first, bytes, section, offset) = if at >= LOW {
         match cover(at as usize, len) {
             Cover::Run(section, offset) => (at as usize, len, section, offset),
+            Cover::None if budgeted && pin_private() && private_committed(at as usize, len) => {
+                return open_pinned(device, at, end);
+            }
             other if budgeted => return Err((3, refused_section(at, other).to_owned())),
             other => return Err((3, format!("not one stretch of a section: {other:?}"))),
         }
@@ -492,6 +680,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64, budgeted: bool) -> Resu
                 end: first + bytes,
                 heap,
                 high_view: view,
+                pin: None,
             })
         }
         Err(e) => {
@@ -499,6 +688,45 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64, budgeted: bool) -> Resu
             Err((5, format!("refused by the host: {e}")))
         }
     }
+}
+
+/// Opens `[at, end)` (64 KiB aligned) of the title's own private memory as a
+/// heap where the title has it ([`pin_private`]).
+fn open_pinned(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    let bytes = end - at;
+    match crate::inplace::open(device, crate::inplace::From::Part(at as usize, bytes as usize)) {
+        Ok(heap) => {
+            HIGH_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            tracing::info!(
+                start = format_args!("{at:#x}"),
+                bytes,
+                "renderer port 1B: a listed buffer's own private pages opened as a host heap (the rest of the arena stays watched)"
+            );
+            Ok(Region { start: at, end, heap, high_view: None, pin: Some(PinBytes(bytes)) })
+        }
+        Err(e) => Err((5, format!("refused by the host: {e}"))),
+    }
+}
+
+/// Whether `[at, at + len)` is private memory, committed throughout, in one
+/// allocation (what a heap on the title's own pages may be opened on).
+fn private_committed(at: usize, len: usize) -> bool {
+    let mut here = at;
+    let mut base = None;
+    while here < at + len {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0
+            || info.State != mem::MEM_COMMIT
+            || info.Type != mem::MEM_PRIVATE
+            || *base.get_or_insert(info.AllocationBase as usize) != info.AllocationBase as usize
+        {
+            return false;
+        }
+        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    true
 }
 
 /// Whether every page of `[at, at + len)` is committed.
@@ -593,6 +821,10 @@ pub(crate) fn log(frames: f64) {
             uncommitted = HIGH_FAILED[1].load(Ordering::Relaxed),
             heap_refused = HIGH_FAILED[2].load(Ordering::Relaxed),
             placement_refused = HIGH_FAILED[3].load(Ordering::Relaxed),
+            unlisted = HIGH_UNLISTED.load(Ordering::Relaxed),
+            pinned_private = pin_private(),
+            pins_let_go = PIN_RELEASES[0].load(Ordering::Relaxed),
+            pins_still_held = PIN_RELEASES[1].load(Ordering::Relaxed),
             "renderer port 1B: high buffers in place"
         );
     }
@@ -619,6 +851,45 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
     );
+}
+
+#[cfg(test)]
+mod only_tests {
+    #[test]
+    fn only_listed_high_buffers_go_in_place() {
+        use super::{OnlyEntry, high_listed};
+        let none = || None;
+        assert!(high_listed(0xd669b0000, 0x5a0_0000, None, none));
+        let only = [OnlyEntry::Address(0xd669b0000), OnlyEntry::Address(0xdae15a480)];
+        assert!(high_listed(0xd669b0000, 1, Some(&only), none));
+        assert!(!high_listed(0xd655df000, 1, Some(&only), none));
+        assert!(!high_listed(0, 1, Some(&[]), none));
+    }
+
+    #[test]
+    fn entries_name_buffers_by_offset_or_size_wherever_the_pool_lies() {
+        use super::{OnlyEntry, high_listed};
+        assert_eq!(OnlyEntry::parse(" +0x1d5b0000"), Some(OnlyEntry::Offset(0x1d5b0000)));
+        assert_eq!(OnlyEntry::parse("=3200000"), Some(OnlyEntry::Size(0x3200000)));
+        assert_eq!(OnlyEntry::parse("0xd669b0000"), Some(OnlyEntry::Address(0xd669b0000)));
+        assert_eq!(OnlyEntry::parse("+zz"), None);
+        let only = [OnlyEntry::Offset(0x1d5b0000), OnlyEntry::Size(0x3200000)];
+        // The 90 MB buffer in runs max/t37 and t38: two pools, one offset.
+        assert!(high_listed(0xd669b0000, 0x5a0_0000, Some(&only), || Some(0xd49400000)));
+        assert!(high_listed(0x166bb0000, 0x5a0_0000, Some(&only), || Some(0x149600000)));
+        assert!(!high_listed(0x166bc0000, 0x5a0_0000, Some(&only), || Some(0x149600000)));
+        // The 50 MB one by its size, wherever it is.
+        assert!(high_listed(0x227e50000, 0x3200000, Some(&only), || None));
+    }
+
+    #[test]
+    fn nothing_pinned_lets_the_title_go_on_at_once() {
+        // No heap stands on these pages: no wait, no settle.
+        let began = std::time::Instant::now();
+        assert!(!super::pinned(0x7_1234_0000, 0x1_0000));
+        assert!(super::release_pins(0x7_1234_0000, 0x1_0000, std::time::Duration::from_secs(5)));
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]

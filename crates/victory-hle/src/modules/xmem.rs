@@ -2121,10 +2121,46 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        // Renderer port 1B's heaps on these very pages go first: while one
+        // stands, the pages cannot be freed or decommitted.
+        let len = if size == 0 { allocation_span(address as usize) } else { size };
+        victory_gpu::title_memory_releasing(address as usize, len);
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
+}
+
+/// The title's own `VirtualProtect`. Renderer port 1B's heaps on these
+/// pages go first (`victory_gpu::title_memory_releasing`): pages a heap
+/// stands on cannot change their protection.
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    victory_gpu::title_memory_releasing(address as usize, size);
+    // SAFETY: the title's own arguments.
+    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(address, size, protect, old) }
+}
+
+/// The bytes from `at` to the end of the allocation it lies in (0 if `at`
+/// is not in one): what a release of size 0 frees.
+fn allocation_span(at: usize) -> usize {
+    let query = |address: usize| {
+        // SAFETY: plain data the query fills in.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size; any address may be asked.
+        let found = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), address as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        (found != 0).then_some(info)
+    };
+    let Some(first) = query(at) else {
+        return 0;
+    };
+    let base = first.AllocationBase as usize;
+    let mut end = at;
+    while let Some(next) = query(end).filter(|next| next.AllocationBase as usize == base && next.RegionSize != 0) {
+        end = next.BaseAddress as usize + next.RegionSize;
+    }
+    end - at
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2133,6 +2169,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
@@ -2153,6 +2190,20 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_of_size_zero_covers_its_whole_allocation() {
+        // SAFETY: a fresh allocation of ours, freed at the end.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!at.is_null());
+            // Committed in the middle only: three regions, one allocation.
+            assert!(!VirtualAlloc(at.cast::<u8>().add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert_eq!(allocation_span(at as usize), 3 * PAGE);
+            assert_eq!(allocation_span(at as usize + PAGE), 2 * PAGE);
+            assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
+        }
+    }
 
     #[test]
     fn graphics_pool_selection_matches_the_observed_high_arena() {

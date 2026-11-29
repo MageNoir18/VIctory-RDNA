@@ -678,7 +678,10 @@ unsafe fn wait_for_inputs<'a>(
             ).is_ok() && options.EnhancedBarriersSupported.as_bool()
         }
     });
-    if scoped && let Some(budget) = budget.buffer
+    // Not in a list that may go to the compute queue: reaching its DIRECT
+    // list here sent the whole list to DIRECT (run t32: 6 lists a frame,
+    // "native DIRECT command"); the UAV barrier below is recorded on both.
+    if scoped && !list.compute_candidate() && let Some(budget) = budget.buffer
         && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
     {
         // The device-local budget is explicitly transitioned by legacy

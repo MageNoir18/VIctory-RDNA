@@ -5516,7 +5516,7 @@ impl Host {
         &self, lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<Option<async_compute::Point>> {
         if let Some(compute) = &self.compute {
-            return compute.send(&self.queue, async_compute::Engine::Direct, 0, None, true, lists).map(Some);
+            return compute.send(&self.queue, async_compute::Engine::Direct, 0, None, async_compute::Kind::Ours, lists).map(Some);
         }
         // SAFETY: the caller supplies closed Direct command lists.
         unsafe { self.queue.ExecuteCommandLists(lists) };
@@ -5535,19 +5535,30 @@ impl Host {
 
     fn send_async(
         &self, title: usize, lists: &[Option<ID3D12CommandList>],
-        engines: &[(async_compute::Engine, bool)], cuts: &[usize], value: u64,
+        engines: &[(async_compute::Engine, async_compute::Kind)], cuts: &[usize], value: u64,
     ) -> windows::core::Result<()> {
         let compute = self.compute.as_ref().unwrap();
         let mut before = None;
         let mut start = 0;
         for end in cuts.iter().copied().chain([lists.len()]) {
             while start < end {
-                let engine = engines[start].0;
+                let (engine, kind) = engines[start];
+                // With only the waits work needs ([`async_compute::waits_all`]
+                // off), our work and the title's go in runs of their own:
+                // the title's lists of a run with an upload in front would
+                // all have waited for the other engine with it.
+                let all = async_compute::waits_all();
                 let stop = (start + 1..end)
-                    .find(|&i| engines[i].0 != engine)
+                    .find(|&i| engines[i].0 != engine || !all && engines[i].1 != kind)
                     .unwrap_or(end);
-                let shared = engines[start..stop].iter().any(|&(_, shared)| shared);
-                before = Some(compute.send(&self.queue, engine, title, before, shared, &lists[start..stop])?);
+                use async_compute::Kind;
+                let kind = if all {
+                    // As before: a run waits if any of its lists does.
+                    if engines[start..stop].iter().any(|&(_, k)| k != Kind::Marker) { Kind::Ours } else { Kind::Marker }
+                } else {
+                    kind
+                };
+                before = Some(compute.send(&self.queue, engine, title, before, kind, &lists[start..stop])?);
                 start = stop;
             }
         }
@@ -6115,7 +6126,7 @@ impl Host {
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
                 if enabled {
-                    engines.push((async_compute::Engine::Direct, true));
+                    engines.push((async_compute::Engine::Direct, async_compute::Kind::Ours));
                 }
             }
             prelude_ns += t1.elapsed().as_nanos() as u64;
@@ -6140,13 +6151,15 @@ impl Host {
             });
             if let Some(Ok((list, dispatches))) = compute {
                 lists.push(Some(list));
-                engines.push((async_compute::Engine::Compute, true));
+                engines.push((async_compute::Engine::Compute, async_compute::Kind::Title));
                 compute_lists += 1;
                 compute_dispatches += dispatches;
             } else {
                 lists.push(list.list.direct().cast().ok());
                 if enabled {
-                    engines.push((async_compute::Engine::Direct, true));
+                    // (The steps done on the card are ours.)
+                    let kind = if own_list { async_compute::Kind::Ours } else { async_compute::Kind::Title };
+                    engines.push((async_compute::Engine::Direct, kind));
                     if let Some(Err(reason)) = compute {
                         async_compute::fallback(reason);
                         fallback_lists += 1;
@@ -6214,7 +6227,7 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Compare));
             lists.push(Some(check));
             if enabled {
-                engines.push((async_compute::Engine::Direct, true));
+                engines.push((async_compute::Engine::Direct, async_compute::Kind::Ours));
             }
         }
         {
@@ -6252,8 +6265,8 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
             if enabled {
-                engines.insert(0, (async_compute::Engine::Direct, false));
-                engines.push((async_compute::Engine::Direct, false));
+                engines.insert(0, (async_compute::Engine::Direct, async_compute::Kind::Marker));
+                engines.push((async_compute::Engine::Direct, async_compute::Kind::Marker));
             }
             firsts.iter_mut().for_each(|first| *first += 1);
         }
@@ -6265,8 +6278,8 @@ impl Host {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 if enabled {
-                    engines.insert(0, (async_compute::Engine::Direct, false));
-                    engines.push((async_compute::Engine::Direct, false));
+                    engines.insert(0, (async_compute::Engine::Direct, async_compute::Kind::Marker));
+                    engines.push((async_compute::Engine::Direct, async_compute::Kind::Marker));
                 }
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
@@ -10226,6 +10239,15 @@ impl Meter {
                     checks / 1e6,
                     buffers / 1e6,
                     textures / 1e6,
+                );
+                let [asking, guards, stale, refreshes, looked, pages] =
+                    crate::shadow::refresh_split().map(|n| n as f64 / frames);
+                tracing::info!(
+                    "watched refreshes per frame (summed worker elapsed): asking which pages were written {:.2} ms, the guards {:.2}, copying the stale pages {:.2}; {refreshes:.0} refreshes over {:.1} MiB, {pages:.0} pages found written",
+                    asking / 1e6,
+                    guards / 1e6,
+                    stale / 1e6,
+                    looked / 1048576.0
                 );
                 let [envelope, scheduled, split, copied] =
                     FRONT_RANGES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);

@@ -1520,9 +1520,37 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// With `VICTORY_SUBMIT_PROFILE=1`, of the watched refreshes
+/// ([`Shadow::update_free`]): ns asking which pages were written
+/// (`crate::watch::writes`), ns looking at the guards, ns copying the stale
+/// pages (`copy_stale`); refreshes, bytes they looked over, pages found
+/// written. Taken by [`refresh_split`].
+static REFRESH_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`REFRESH_SPLIT`] since the last call, emptied.
+pub(crate) fn refresh_split() -> [u64; 6] {
+    REFRESH_SPLIT.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+/// Threads kept for the submitting thread's wide work (front refreshes,
+/// snapshots, sends): a quarter of the logical cores, 2 to 6, unless
+/// `VICTORY_WIDE_THREADS=<n>` (1 to 16) says otherwise.
+///
+/// With 7 threads (6 and the submitting one) the front refreshes of run t43
+/// took 40-66 ms of the threads together and 11-17 ms of the submitting
+/// thread while it moved: the refreshes, not the asking, are most of
+/// `refresh_front`, and the submitting thread is what the card waits for.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let default = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default, |n| n.clamp(1, 16));
+        tracing::info!(threads = n, default, "threads beside the submitting thread for its wide work (VICTORY_WIDE_THREADS)");
+        n
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -4110,11 +4138,28 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            let profile = crate::host::submit_profile().then(std::time::Instant::now);
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                let asked = profile.map(|began| {
+                    let now = std::time::Instant::now();
+                    REFRESH_SPLIT[0].fetch_add((now - began).as_nanos() as u64, Ordering::Relaxed);
+                    now
+                });
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let guards = asked.map(|asked| {
+                    let now = std::time::Instant::now();
+                    REFRESH_SPLIT[1].fetch_add((now - asked).as_nanos() as u64, Ordering::Relaxed);
+                    now
+                });
                 let copied = self.copy_stale(from, to, now, &written);
+                if let Some(guards) = guards {
+                    REFRESH_SPLIT[2].fetch_add(guards.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    REFRESH_SPLIT[3].fetch_add(1, Ordering::Relaxed);
+                    REFRESH_SPLIT[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+                    REFRESH_SPLIT[5].fetch_add(written.len() as u64, Ordering::Relaxed);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
