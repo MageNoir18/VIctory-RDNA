@@ -1,0 +1,103 @@
+name: Victory RDNA - audited Windows release
+
+on:
+  push:
+    branches:
+      - codex/ci-baseline-rdna
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build pinned release without running it
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out the exact audited source revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 387de9bcca4579a2139193b2cc51be56830d4b52
+          persist-credentials: false
+
+      - name: Verify repository and Cargo.lock before any build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedHead = '387de9bcca4579a2139193b2cc51be56830d4b52'
+          $expectedLock = '22F85D7ECC51CAD7A7E32D70EDE9E5C54BDAF69FFB3EB7C4D11594DAA6BF8DC9'
+          $actualHead = (git rev-parse HEAD).Trim()
+          $actualLock = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash
+          if ($actualHead -ne $expectedHead) { throw "Unexpected source revision: $actualHead" }
+          if ($actualLock -ne $expectedLock) { throw "Cargo.lock hash differs: $actualLock" }
+          New-Item -ItemType Directory -Force -Path 'target/ci-baseline' | Out-Null
+          "Source commit: $actualHead" | Set-Content 'target/ci-baseline/environment.txt'
+          "Cargo.lock SHA256: $actualLock" | Add-Content 'target/ci-baseline/environment.txt'
+
+      - name: Install pinned Rust toolchain and record compiler environment
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+          "Runner: $env:RUNNER_OS / $env:RUNNER_ARCH" | Add-Content 'target/ci-baseline/environment.txt'
+          "Image: $env:ImageOS $env:ImageVersion" | Add-Content 'target/ci-baseline/environment.txt'
+          rustc +1.98.1 --version --verbose | Add-Content 'target/ci-baseline/environment.txt'
+          cargo +1.98.1 --version | Add-Content 'target/ci-baseline/environment.txt'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path -LiteralPath $vswhere) {
+            & $vswhere -latest -products '*' -property installationPath | Add-Content 'target/ci-baseline/environment.txt'
+            & $vswhere -latest -products '*' -property installationVersion | Add-Content 'target/ci-baseline/environment.txt'
+          }
+          $sdkLib = 'C:\Program Files (x86)\Windows Kits\10\Lib'
+          if (Test-Path -LiteralPath $sdkLib) {
+            Get-ChildItem -LiteralPath $sdkLib -Directory | Select-Object -ExpandProperty Name | Add-Content 'target/ci-baseline/environment.txt'
+          }
+          Get-Content 'target/ci-baseline/environment.txt'
+
+      - name: Compile the release executable once (never execute it)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $start = (Get-Date).ToUniversalTime()
+          $command = 'cargo +1.98.1 build --frozen --release -p victory --bin victory --target x86_64-pc-windows-msvc'
+          & cargo +1.98.1 build --frozen --release -p victory --bin victory --target x86_64-pc-windows-msvc 2>&1 |
+            Tee-Object -FilePath 'target/ci-baseline/build.log'
+          $code = $LASTEXITCODE
+          $finished = (Get-Date).ToUniversalTime()
+          $exe = 'target/x86_64-pc-windows-msvc/release/victory.exe'
+          $hasBinary = Test-Path -LiteralPath $exe -PathType Leaf
+          $report = [ordered]@{
+            source_commit = '387de9bcca4579a2139193b2cc51be56830d4b52'
+            command = $command
+            started_utc = $start.ToString('o')
+            completed_utc = $finished.ToString('o')
+            duration_seconds = [math]::Round(($finished - $start).TotalSeconds, 3)
+            cargo_exit_code = $code
+            binary_exists = $hasBinary
+            binary_sha256 = $null
+            binary_size_bytes = $null
+          }
+          if ($hasBinary) {
+            $report.binary_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+            $report.binary_size_bytes = (Get-Item -LiteralPath $exe).Length
+          }
+          $report | ConvertTo-Json -Depth 4 | Set-Content 'target/ci-baseline/build-result.json'
+          Get-Content 'target/ci-baseline/build-result.json'
+          if ($code -ne 0) { exit $code }
+          if (-not $hasBinary) { throw 'Cargo succeeded, but victory.exe was not found' }
+
+      - name: Save build evidence and executable if present
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: victory-rdna-audited-release
+          path: |
+            target/ci-baseline/
+            target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 0
