@@ -3,7 +3,7 @@ name: Victory RDNA - GPU and shader quality gate
 on:
   push:
     branches:
-      - codex/ci-rdna-gpu-tests
+      - codex/verify-depth-bounds
 
 permissions:
   contents: read
@@ -20,16 +20,16 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Check out pinned RDNA revision
+      - name: Check out revision under test
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d5662ea3fe09721bbc658be0ddd21486a2306964
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Verify source and Cargo.lock
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD).Trim() -ne 'd5662ea3fe09721bbc658be0ddd21486a2306964') { throw 'Unexpected source commit' }
+          if ((git rev-parse HEAD).Trim() -ne '${{ github.sha }}') { throw 'Unexpected source commit' }
           $lock = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash
           if ($lock -ne '22F85D7ECC51CAD7A7E32D70EDE9E5C54BDAF69FFB3EB7C4D11594DAA6BF8DC9') { throw 'Unexpected lockfile SHA256' }
 
@@ -50,7 +50,7 @@ jobs:
             Tee-Object -FilePath 'target/ci-gpu-tests/test.log'
           $code = $LASTEXITCODE
           [ordered]@{
-            source_commit = 'd5662ea3fe09721bbc658be0ddd21486a2306964'
+            source_commit = '${{ github.sha }}'
             command = 'cargo +1.98.1 test --frozen --package victory-gpu --package victory-shader --target x86_64-pc-windows-msvc'
             started_utc = $start.ToString('o')
             completed_utc = (Get-Date).ToUniversalTime().ToString('o')
