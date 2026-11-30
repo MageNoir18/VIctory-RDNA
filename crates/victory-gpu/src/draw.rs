@@ -593,6 +593,11 @@ pub(crate) fn indirect_profile_line(frames: f64) {
         INDIRECT_TABLE_NS.each_ref().map(|total| {
             total.swap(0, Ordering::Relaxed) as f64 * f64::from(INDIRECT_SAMPLE_EVERY) / 1e6 / frames
         });
+    let [hit, made_shared, not_texture, constant, other_view, unshareable, other] =
+        SHARE_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "fresh descriptor tables per frame: {hit:.0} found shared, {made_shared:.0} made and shared; not shared: {not_texture:.0} for a view other than a texture's, {constant:.0} for a constant buffer copied, {other_view:.0} for another view, {unshareable:.0} not to be shared (written or too large), {other:.0} other"
+    );
     if batch_hit + batch_open + window_hit + single != 0.0 {
         tracing::info!(
             "indirect translation per frame (sampled): lookup {lookup:.2} ms, signature {signature:.2}, clamp {clamp:.2}, bind {bind:.2}, record {record:.2}; clamp routes per frame: batch hit {batch_hit:.0}, new batch {batch_open:.0}, window hit {window_hit:.0}, standalone {single:.0}"
@@ -4287,12 +4292,17 @@ impl State {
                 && !writes
                 && if share_wide() { n <= 256 } else { group.indexed.is_empty() && n <= 64 };
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            // Shared by what the table holds, wherever the title wrote it
+            // ([`share_anywhere`]): its tables for draws are written afresh
+            // into a ring of its heap, at another place every frame.
+            let share_key = (host.heap.as_raw() as usize, (if share_anywhere() { 0 } else { table }, n, key.2));
             if share && !self.fresh_tables.contains_key(&key)
-                && let Some(shared) = shared_tables((host.heap.as_raw() as usize, key), |tables| {
-                    tables.get(&(host.heap.as_raw() as usize, key))
+                && let Some(shared) = shared_tables(share_key, |tables| {
+                    tables.get(&share_key)
                         .and_then(std::sync::Weak::upgrade)
                 }).filter(|shared| shared.matches(table, revision))
             {
+                SHARE_STATS[0].fetch_add(1, Ordering::Relaxed);
                 if let Some(title) = title_first {
                     for (i, entry) in shared.slots.iter().enumerate() {
                         let k = i as u32;
@@ -4419,7 +4429,10 @@ impl State {
                     if let Some(slots) = &mut shared_slots {
                         if let (&View::Shader(resource, _), Some(stamp)) = (view, stamp) {
                             slots.push(SharedSlot { record, backing: SharedBacking::Texture(resource, stamp) });
+                        } else if let Some(backing) = share_buffers().then(|| buffer_backing(view)).flatten() {
+                            slots.push(SharedSlot { record, backing });
                         } else {
+                            SHARE_STATS[2].fetch_add(1, Ordering::Relaxed);
                             shared_slots = None;
                         }
                     }
@@ -4481,7 +4494,9 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
-                        shared_slots = None;
+                        if shared_slots.take().is_some() {
+                            SHARE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4491,7 +4506,9 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        shared_slots = None;
+                        if shared_slots.take().is_some() {
+                            SHARE_STATS[4].fetch_add(1, Ordering::Relaxed);
+                        }
                         host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -4533,7 +4550,7 @@ impl State {
             let shared = shared_slots.filter(|slots| slots.len() == n as usize && revision == crate::descriptor::view_revision())
                 .map(|slots| {
                     let shared = std::sync::Arc::new(SharedTable { heap_ptr, heap: host.heap.clone(), first, revision, slots });
-                    let cache_key = (host.heap.as_raw() as usize, key);
+                    let cache_key = share_key;
                     shared_tables(cache_key, |tables| {
                         if tables.len() < 256 {
                             tables.insert(cache_key, std::sync::Arc::downgrade(&shared));
@@ -4541,6 +4558,7 @@ impl State {
                     });
                     shared
                 });
+            SHARE_STATS[if !share { 5 } else if shared.is_some() { 1 } else { 6 }].fetch_add(1, Ordering::Relaxed);
             if shared.is_none() {
                 self.dynamic.push((heap_ptr, first, n));
             }
@@ -5393,6 +5411,29 @@ enum SharedBacking {
     Null,
     Texture(usize, crate::descriptor::host::TextureTemplate),
     Constant(u64, u32, usize, u64),
+    /// A buffer view read from a host copy: that copy's buffer and the GPU
+    /// address the view begins at ([`share_buffers`]).
+    Buffer(usize, u64),
+}
+
+/// Whether table snapshots holding buffer views a shader reads are shared too
+/// (`VICTORY_SHARE_BUFFERS=0`: only those of textures, as before). In run
+/// t59 6,500 of the fresh tables of a frame were made anew for such a view
+/// alone, against 3,000 shared.
+fn share_buffers() -> bool {
+    crate::toggled!("VICTORY_SHARE_BUFFERS")
+}
+
+/// What a shared snapshot keeps of a buffer view a shader reads: `None` for
+/// any other view, or one with no host copy.
+fn buffer_backing(view: &View) -> Option<SharedBacking> {
+    // (Views of placed memory too: the title's buffers are mostly memory it
+    // placed itself; t60 still made 10,600 tables a frame anew for them.)
+    if !matches!(view, View::Shader(..) | View::Placed(false, ..)) {
+        return None;
+    }
+    let (shadow, address, _) = crate::descriptor::host::buffer_copy(view)?;
+    Some(SharedBacking::Buffer(shadow.buffer.as_raw() as usize, shadow.gpu(address)))
 }
 
 struct SharedTable {
@@ -5416,6 +5457,11 @@ impl SharedTable {
                 && match slot.backing {
                     SharedBacking::Null => true,
                     SharedBacking::Texture(resource, stamp) => stamp.still_shows_resource(resource),
+                    SharedBacking::Buffer(buffer, gpu) => slot
+                        .record
+                        .and_then(crate::descriptor::view_record)
+                        .and_then(|view| buffer_backing(&view))
+                        .is_some_and(|now| matches!(now, SharedBacking::Buffer(b, g) if b == buffer && g == gpu)),
                     SharedBacking::Constant(address, size, resource, gpu) => {
                         crate::shadow::find(address, u64::from(size)).is_some_and(|shadow| {
                             shadow.in_place() && shadow.buffer.as_raw() as usize == resource && shadow.gpu(address) == gpu
@@ -5488,6 +5534,19 @@ fn table_alive(table: u64, n: u32) -> bool {
 fn share_wide() -> bool {
     crate::toggled!("VICTORY_SHARE_WIDE")
 }
+
+/// Whether shared table snapshots are found by what the table holds alone,
+/// not also by where it lies in the heap (`VICTORY_SHARE_ANYWHERE=0`: by
+/// both, as before).
+fn share_anywhere() -> bool {
+    crate::toggled!("VICTORY_SHARE_ANYWHERE")
+}
+
+/// Fresh descriptor tables since the last profile line: found shared, made
+/// and shared, then of those not shared: a slot of a view other than a
+/// texture's, a constant buffer copied, another view made as it was, the
+/// table not one to share (written, or too large), and other reasons.
+pub(crate) static SHARE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn share_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -6924,17 +6924,31 @@ impl HostList {
             let mut spans = Vec::new();
             for step in &deferred.copies {
                 match step {
-                    Step::Refresh(shadow, at, len) if !shadow.in_place() => spans.push((shadow.clone(), *at, *len)),
+                    // Not copies in the card's memory: what shaders wrote there
+                    // is found by comparing with what was sent up, and a
+                    // refresh outside the submission's order changed that
+                    // under a landing (runs t51, t55: the title crashed
+                    // three times in three runs at title+0x23cf683, a null
+                    // write; never with this off).
+                    Step::Refresh(shadow, at, len) if !shadow.in_place() && !shadow.carded() => {
+                        spans.push((shadow.clone(), *at, *len))
+                    }
                     Step::Copy(..) | Step::Run(_) => break,
                     _ => {}
                 }
             }
             spans
         };
+        // A list names the same host copy draw after draw: each copy once,
+        // its ranges joined, before anything is looked at (run t51: 30,000
+        // refreshes in 441 lists a frame, 56-65 ms of the closing threads).
+        let joined = join_refreshes(&spans);
         let mut copied = 0u64;
-        for (shadow, at, len) in &spans {
-            if !shadow.nothing_new(*at, *len) {
-                copied += shadow.update(*at, *len) as u64;
+        for (shadow, ranges) in &joined {
+            for &(from, to) in ranges {
+                if !shadow.nothing_new(from, to - from) {
+                    copied += shadow.update(from, to - from) as u64;
+                }
             }
         }
         for (count, n) in EARLY_REFRESH.iter().zip([1, spans.len() as u64, copied, began.elapsed().as_micros() as u64]) {
@@ -8366,6 +8380,37 @@ static FRONT_RANGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::ato
 pub(crate) fn refresh_at_close() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AT_CLOSE").is_some_and(|v| v == "1"))
+}
+
+/// `spans` (copy, address, bytes) by host copy, each copy's ranges sorted and
+/// joined where they touch or overlap.
+fn join_refreshes(
+    spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> {
+    let mut by: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> =
+        std::collections::HashMap::new();
+    for (shadow, at, len) in spans {
+        if *len == 0 {
+            continue;
+        }
+        by.entry(std::sync::Arc::as_ptr(shadow) as usize)
+            .or_insert_with(|| (shadow.clone(), Vec::new()))
+            .1
+            .push((*at, at + len));
+    }
+    by.into_values()
+        .map(|(shadow, mut ranges)| {
+            ranges.sort_unstable();
+            let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for (from, to) in ranges {
+                match joined.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => joined.push((from, to)),
+                }
+            }
+            (shadow, joined)
+        })
+        .collect()
 }
 
 /// [`HostList::refresh_early`], since the last frame line: lists, refreshes,
@@ -12486,3 +12531,26 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod join_refresh_tests {
+    #[test]
+    fn a_lists_refreshes_are_joined_per_host_copy() {
+        let mut one = vec![0u8; 1 << 16];
+        let mut two = vec![0u8; 1 << 16];
+        let a = crate::shadow::Shadow::unbacked(0x10_0000, one.as_mut_ptr(), one.len() as u64, false);
+        let b = crate::shadow::Shadow::unbacked(0x20_0000, two.as_mut_ptr(), two.len() as u64, false);
+        let spans = vec![
+            (a.clone(), 0x10_0000, 0x100),
+            (b.clone(), 0x20_0000, 0x40),
+            (a.clone(), 0x10_0080, 0x100),
+            (a.clone(), 0x10_0400, 0x10),
+            (a.clone(), 0x10_0180, 0x0),
+            (b.clone(), 0x20_0040, 0x40),
+        ];
+        let mut joined = super::join_refreshes(&spans);
+        joined.sort_by_key(|(_, ranges)| ranges[0].0);
+        let ranges: Vec<Vec<(usize, usize)>> = joined.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(ranges, vec![vec![(0x10_0000, 0x10_0180), (0x10_0400, 0x10_0410)], vec![(0x20_0000, 0x20_0080)]]);
+    }
+}
