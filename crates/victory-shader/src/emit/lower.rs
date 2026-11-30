@@ -1809,10 +1809,6 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2034,11 +2030,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let barrier_uav = if writes_uavs {
-            barrier_uav::barrier_needs_uav_fence(p, &no_barrier)
-        } else {
-            HashSet::new()
-        };
+        let barrier_uav = barrier_uav::barrier_needs_uav_fence(p, &no_barrier);
         Lower {
             s,
             x,

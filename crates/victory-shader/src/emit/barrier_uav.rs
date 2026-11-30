@@ -172,6 +172,23 @@ mod tests {
     }
 
     #[test]
+    fn global_store_without_a_buffer_or_image_write_fences_the_next_barrier() {
+        let words = [
+            S_BARRIER,
+            0xDC70_8000, // global_store_dword v[0:1], v2, off
+            0x007D_0200,
+            S_BARRIER,
+            S_ENDPGM,
+        ];
+        let p = build(&words);
+        assert_eq!(p.blocks[0].insts[1].name(), "global_store_dword");
+        assert_eq!(
+            barrier_needs_uav_fence(&p, &HashSet::new()),
+            HashSet::from([(0, 2)])
+        );
+    }
+
+    #[test]
     fn no_barrier_block_does_not_clear_dirty_uav_state() {
         let mut w = Vec::new();
         w.extend(BUFFER_STORE_DWORD);
