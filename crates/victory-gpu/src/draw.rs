@@ -5916,7 +5916,14 @@ static TEXTURE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The texture thread, since the start: its passes, the textures it sent
 /// ahead, and a list's passes left out while one of its ran.
-pub(crate) static TEXTURE_THREAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) static TEXTURE_THREAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Lists waiting for translation past which the texture thread leaves its
+/// pass out (`VICTORY_TEXTURE_THREAD_WAITING`, 1 if not given).
+fn texture_thread_waiting() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_TEXTURE_THREAD_WAITING").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
 
 /// The view heap the texture thread serves: the one the last pass with a
 /// list had bound.
@@ -5924,7 +5931,7 @@ static TEXTURE_HEAP: std::sync::Mutex<Option<crate::descriptor::HeapRef>> = std:
 
 /// Whether first uploads of textures picked by index are also taken by a
 /// thread of their own between passes (`VICTORY_TEXTURE_THREAD=0`: only by
-/// the passes in the lists, as before). It needs the uploads that go ahead
+/// the passes in the lists; off unless `=1`). It needs the uploads that go ahead
 /// on their own queue (`VICTORY_UPLOAD_AHEAD=1`, `VICTORY_SHOW_AFTER=1`).
 ///
 /// In the lists the pass got 3 ms of a recording thread a frame, and up to
@@ -5935,7 +5942,7 @@ static TEXTURE_HEAP: std::sync::Mutex<Option<crate::descriptor::HeapRef>> = std:
 pub(crate) fn texture_thread_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_TEXTURE_THREAD").is_none_or(|v| v != "0")
+        std::env::var_os("VICTORY_TEXTURE_THREAD").is_some_and(|v| v == "1")
             && crate::texture::ahead::on()
             && crate::descriptor::host::show_after()
     })
@@ -5968,6 +5975,15 @@ fn texture_thread_heap(heap: &crate::descriptor::Heap) {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-textures".into()).spawn(|| {
             crate::cores::keep_helper_on_fast_cores("victory-textures");
+            // Below the translating threads: in heavy scenes they are what the
+            // frame waits for (runs t49-t52: heavy scenes 15.6 FPS without
+            // the thread, 6.8-14.2 with it; t53, without, 15.0 at 10,700
+            // draws).
+            {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                // SAFETY: this thread's own handle.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            }
             let (ms, rest) = texture_thread_ms();
             tracing::info!(ms, rest, "textures picked by index: first uploads also taken by a thread of their own (VICTORY_TEXTURE_THREAD)");
             loop {
@@ -5975,6 +5991,12 @@ fn texture_thread_heap(heap: &crate::descriptor::Heap) {
                 // In the world only: loading screens give the lists' passes
                 // their whole budget.
                 if !world_frame(crate::frame::current()) {
+                    continue;
+                }
+                // And not while lists wait to be translated: its uploads'
+                // reading and detiling take the cores translation needs.
+                if crate::list::thin::waiting() > texture_thread_waiting() {
+                    TEXTURE_THREAD[3].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let Some(heap) = TEXTURE_HEAP.lock().unwrap_or_else(|e| e.into_inner()).clone() else {

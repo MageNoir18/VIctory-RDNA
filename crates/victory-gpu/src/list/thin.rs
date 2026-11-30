@@ -235,6 +235,12 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+
+/// Recordings waiting for a translating thread now (for work of ours that
+/// gives way to translation: the texture thread, `crate::draw`).
+pub(crate) fn waiting() -> usize {
+    held(&READY).len()
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());

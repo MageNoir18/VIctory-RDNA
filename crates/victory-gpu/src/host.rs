@@ -6888,6 +6888,9 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        if refresh_at_close() {
+            self.refresh_early();
+        }
         if let Some(profile) = &self.shader_profile {
             profile.lock().unwrap_or_else(|e| e.into_inner()).resolve(&self.list);
         }
@@ -6905,6 +6908,37 @@ impl HostList {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
+        }
+    }
+
+    /// [`refresh_at_close`]: the host copies this list's refreshes name are
+    /// brought up to date now, on the thread that closed it, as far as the
+    /// list's first step that writes title memory (a buffer copy, or work
+    /// that may write): what is written after that is the submission's.
+    /// The submission still asks and refreshes as before; it finds most
+    /// pages taken already, and copies only what the title wrote since.
+    fn refresh_early(&self) {
+        let began = std::time::Instant::now();
+        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = {
+            let deferred = self.deferred();
+            let mut spans = Vec::new();
+            for step in &deferred.copies {
+                match step {
+                    Step::Refresh(shadow, at, len) if !shadow.in_place() => spans.push((shadow.clone(), *at, *len)),
+                    Step::Copy(..) | Step::Run(_) => break,
+                    _ => {}
+                }
+            }
+            spans
+        };
+        let mut copied = 0u64;
+        for (shadow, at, len) in &spans {
+            if !shadow.nothing_new(*at, *len) {
+                copied += shadow.update(*at, *len) as u64;
+            }
+        }
+        for (count, n) in EARLY_REFRESH.iter().zip([1, spans.len() as u64, copied, began.elapsed().as_micros() as u64]) {
+            count.fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -8319,6 +8353,24 @@ static FRONT_WORK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 static KEEP_AHEAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 // Bytes in the original envelopes, bytes scheduled, copies split, and bytes copied.
 static FRONT_RANGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a list's refreshes are begun when it is closed, on the thread
+/// that closes it (`VICTORY_REFRESH_AT_CLOSE=1`; off): the first stage of
+/// preparing submissions ahead of the submitting thread.
+///
+/// The submitting thread prepared each submission alone, about 38 ms a frame
+/// in light scenes (run t50), 12 of them the refreshes. Lists are closed by
+/// the translating threads (`VICTORY_THIN`), often a frame's worth ahead
+/// of their submission's turn: most of what their refreshes copy is
+/// there by then.
+pub(crate) fn refresh_at_close() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AT_CLOSE").is_some_and(|v| v == "1"))
+}
+
+/// [`HostList::refresh_early`], since the last frame line: lists, refreshes,
+/// bytes copied, microseconds (all threads).
+static EARLY_REFRESH: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub(crate) fn submit_profile() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -10249,6 +10301,14 @@ impl Meter {
                     stale / 1e6,
                     looked / 1048576.0
                 );
+                if refresh_at_close() {
+                    let [lists, refreshes, copied, us] = EARLY_REFRESH.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "refreshes begun when lists were closed per frame (VICTORY_REFRESH_AT_CLOSE): {lists:.0} lists, {refreshes:.0} refreshes, {:.1} MiB copied, {:.2} ms on the closing threads",
+                        copied / 1048576.0,
+                        us / 1e3
+                    );
+                }
                 let [lock, walk, parts, take, runs, bytes] = crate::shadow::stale_split().map(|n| n as f64 / frames);
                 tracing::info!(
                     "copying the stale pages per frame (summed worker elapsed): waiting for the page record {:.2} ms, walking the pages {:.2}, asking the written parts {:.2}, copying {:.2}; {runs:.0} runs, {:.1} MiB",
@@ -10381,9 +10441,9 @@ impl Meter {
                 );
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 if crate::draw::texture_thread_on() {
-                    let [passes, ahead, left_out] = crate::draw::TEXTURE_THREAD.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    let [passes, ahead, left_out, gave_way] = crate::draw::TEXTURE_THREAD.each_ref().map(|n| n.load(Ordering::Relaxed));
                     tracing::info!(
-                        "the texture thread (VICTORY_TEXTURE_THREAD), since the start: {passes} passes, {ahead} textures sent ahead by it, {left_out} passes of lists left out while one of its ran"
+                        "the texture thread (VICTORY_TEXTURE_THREAD), since the start: {passes} passes, {ahead} textures sent ahead by it, {left_out} passes of lists left out while one of its ran, {gave_way} passes left out while lists waited for translation"
                     );
                 }
                 if let Some(line) = crate::texstore::line() {
