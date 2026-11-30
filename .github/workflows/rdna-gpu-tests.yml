@@ -1,0 +1,69 @@
+name: Victory RDNA - GPU and shader quality gate
+
+on:
+  push:
+    branches:
+      - codex/ci-rdna-gpu-tests
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test GPU and shader crates (no game data)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out pinned RDNA revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d5662ea3fe09721bbc658be0ddd21486a2306964
+          persist-credentials: false
+
+      - name: Verify source and Cargo.lock
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne 'd5662ea3fe09721bbc658be0ddd21486a2306964') { throw 'Unexpected source commit' }
+          $lock = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash
+          if ($lock -ne '22F85D7ECC51CAD7A7E32D70EDE9E5C54BDAF69FFB3EB7C4D11594DAA6BF8DC9') { throw 'Unexpected lockfile SHA256' }
+
+      - name: Install Rust toolchain and fetch locked dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust install failed' }
+          cargo +1.98.1 fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo fetch failed' }
+
+      - name: Run pinned GPU and shader tests
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path 'target/ci-gpu-tests' | Out-Null
+          $start = (Get-Date).ToUniversalTime()
+          cargo +1.98.1 test --frozen --package victory-gpu --package victory-shader --target x86_64-pc-windows-msvc 2>&1 |
+            Tee-Object -FilePath 'target/ci-gpu-tests/test.log'
+          $code = $LASTEXITCODE
+          [ordered]@{
+            source_commit = 'd5662ea3fe09721bbc658be0ddd21486a2306964'
+            command = 'cargo +1.98.1 test --frozen --package victory-gpu --package victory-shader --target x86_64-pc-windows-msvc'
+            started_utc = $start.ToString('o')
+            completed_utc = (Get-Date).ToUniversalTime().ToString('o')
+            cargo_exit_code = $code
+          } | ConvertTo-Json | Set-Content 'target/ci-gpu-tests/test-result.json'
+          Get-Content 'target/ci-gpu-tests/test-result.json'
+          if ($code -ne 0) { exit $code }
+
+      - name: Preserve test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: victory-rdna-gpu-shader-tests
+          path: target/ci-gpu-tests/
+          if-no-files-found: warn
+          retention-days: 14
