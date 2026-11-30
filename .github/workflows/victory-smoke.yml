@@ -1,0 +1,44 @@
+name: Victory CLI smoke test (no game files)
+
+on:
+  push:
+    branches:
+      - codex/ci-victory-smoke
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    name: Verify and start the pinned Victory CLI once
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download the previously verified CI artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download 46494766172 -R MageNoir18/VIctory-RDNA -n victory-rdna-current-release -D artifact
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+
+      - name: Verify SHA-256 and execute only --version once
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'artifact/x86_64-pc-windows-msvc/release/victory.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected executable absent' }
+          $size = (Get-Item -LiteralPath $exe).Length
+          if ($size -ne 12348928) { throw "Unexpected executable size: $size" }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($hash -ne '4DE15AA4BFDA3AC83F9BD39243850CA47DB1EB137942DD20D6524B2B2BFFB848') {
+            throw "Unexpected executable SHA256: $hash"
+          }
+          Write-Host "Verified Victory SHA256: $hash"
+          & $exe --version
+          $code = $LASTEXITCODE
+          Write-Host "Victory --version exit code: $code"
+          if ($code -ne 0) { throw "Victory CLI version check failed with code $code" }
