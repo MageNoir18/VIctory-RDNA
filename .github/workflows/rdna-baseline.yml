@@ -59,6 +59,12 @@ jobs:
           }
           Get-Content 'target/ci-baseline/environment.txt'
 
+      - name: Download locked dependencies for the fresh runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo +1.98.1 fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency prefetch failed' }
+
       - name: Compile the release executable once (never execute it)
         run: |
           $ErrorActionPreference = 'Continue'
