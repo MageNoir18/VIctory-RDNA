@@ -24,6 +24,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+#[path = "barrier_uav.rs"]
+mod barrier_uav;
 
 type Why = &'static str;
 
@@ -312,8 +314,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// Emitted `(block, inst)` `s_barrier` sites reachable from a UAV store or
+    /// atomic without an intervening barrier (`barrier_uav`).
+    barrier_uav: HashSet<(usize, usize)>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2031,6 +2034,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let barrier_uav = if writes_uavs {
+            barrier_uav::barrier_needs_uav_fence(p, &no_barrier)
+        } else {
+            HashSet::new()
+        };
         Lower {
             s,
             x,
@@ -2093,7 +2101,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            barrier_uav,
             src0: None,
             console_lanes,
             split_lds,
@@ -5943,9 +5951,13 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // fence only when a UAV store/atomic can reach this `s_barrier`
+                // without an intervening barrier (`barrier_uav`).
+                let mut mode = if self.barrier_uav.contains(&(b, i)) {
+                    1 | 2 | 8
+                } else {
+                    1 | 8
+                };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let waits = match super::group_sync() {
@@ -12522,7 +12534,7 @@ impl<'a> Lower<'a> {
                 };
                 let low = dword(self, aligned);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
+                if bits == 16 && self.s.m.maybe_set(byte, 6) & 1 != 0 {
                     let high = dword(self, next);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
@@ -12558,7 +12570,7 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
-            if bits == 16 {
+            if bits == 16 && self.s.m.maybe_set(byte, 6) & 1 != 0 {
                 let second = self.begin_guarded(Some(straddles));
                 for (op, x) in [(and, keep_next), (or, set_next)] {
                     let args = [h, op, next, iu, iu, x];
